@@ -250,7 +250,8 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 	t.Run("namespaced Issuer found", func(t *testing.T) {
 		g := NewWithT(t)
 		cli := fake.NewClientBuilder().Build()
-		g.Expect(cli.Create(context.Background(), certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db"))).To(Succeed())
+		issuerObj := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
+		g.Expect(cli.Create(context.Background(), issuerObj)).To(Succeed())
 
 		g.Expect(controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
 			Namespace: "opendatahub-db",
@@ -283,10 +284,11 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 	t.Run("ClusterIssuer found", func(t *testing.T) {
 		g := NewWithT(t)
 		cli := fake.NewClientBuilder().Build()
+		clusterIssuerGVK := schema.GroupVersionKind{
+			Group: gvk.CertManagerIssuer.Group, Version: gvk.CertManagerIssuer.Version, Kind: "ClusterIssuer",
+		}
 		g.Expect(cli.Create(context.Background(), certManagerObject(
-			schema.GroupVersionKind{Group: gvk.CertManagerIssuer.Group, Version: gvk.CertManagerIssuer.Version, Kind: "ClusterIssuer"},
-			"cluster-client-ca",
-			"",
+			clusterIssuerGVK, "cluster-client-ca", "",
 		))).To(Succeed())
 
 		g.Expect(controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
@@ -379,6 +381,12 @@ func TestDesiredClientCertificate(t *testing.T) {
 	g.Expect(secretLabels).To(Equal(cert.GetLabels()))
 }
 
+func TestValidateClientCertificatePair_EmptyIsNotReady(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(controller.ValidateClientCertificatePair(nil, nil, "role")).
+		To(MatchError(claimerrors.CertificateNotReady{}))
+}
+
 func TestDesiredClientCertificate_IncompleteInput(t *testing.T) {
 	g := NewWithT(t)
 
@@ -391,7 +399,8 @@ func TestDesiredClientCertificate_IncompleteInput(t *testing.T) {
 	}
 
 	g.Expect(controller.DesiredClientCertificate(nil, issuer)).To(BeNil())
-	g.Expect(controller.DesiredClientCertificate(&infraApi.DatabaseClaim{ObjectMeta: metav1.ObjectMeta{Name: "analytics"}}, issuer)).To(BeNil())
+	noUID := &infraApi.DatabaseClaim{ObjectMeta: metav1.ObjectMeta{Name: "analytics"}}
+	g.Expect(controller.DesiredClientCertificate(noUID, issuer)).To(BeNil())
 	g.Expect(controller.DesiredClientCertificate(claim, controller.ClientCertificateIssuer{
 		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
 	})).To(BeNil())

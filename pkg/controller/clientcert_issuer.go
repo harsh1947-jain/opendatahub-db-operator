@@ -18,8 +18,11 @@ package controller
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"maps"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -242,4 +245,31 @@ func DesiredClientCertificate(
 
 func clientCertificateURI(uid types.UID) string {
 	return "urn:opendatahub:databaseclaim:" + string(uid)
+}
+
+// ValidateClientCertificatePair reports whether certPEM/keyPEM are a matching
+// pair, currently valid, and issued for role (the PostgreSQL login / CN).
+func ValidateClientCertificatePair(certPEM, keyPEM []byte, role string) error {
+	if len(certPEM) == 0 || len(keyPEM) == 0 {
+		return claimerrors.CertificateNotReady{}
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return claimerrors.CertificateInvalid{Detail: "tls.crt and tls.key are not a matching pair"}
+	}
+	if len(pair.Certificate) == 0 {
+		return claimerrors.CertificateInvalid{Detail: "tls.crt is empty"}
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return claimerrors.CertificateInvalid{Detail: "tls.crt is not a valid certificate"}
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+		return claimerrors.CertificateInvalid{Detail: "leaf certificate is not currently valid"}
+	}
+	if leaf.Subject.CommonName != role {
+		return claimerrors.CertificateInvalid{Detail: "certificate commonName does not match the claim role"}
+	}
+	return nil
 }

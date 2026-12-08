@@ -18,17 +18,26 @@ package databaseclaim_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -39,6 +48,7 @@ import (
 	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	secretvalue "github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
 )
 
@@ -580,6 +590,132 @@ func TestEnsure_ExternalAvailableExtensionNeverCreates(t *testing.T) {
 	g.Expect(pg.createdRoles).NotTo(BeEmpty())
 }
 
+func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+	certPEM, keyPEM := tlsPairForRole(t, role)
+	issuer := certManagerUnstructured(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
+	issuance := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dbcontroller.ClientCertificateName(claim.UID),
+			Namespace: "opendatahub-db",
+		},
+		Data: map[string][]byte{
+			postgres.SecretKeyTLSCert: certPEM,
+			postgres.SecretKeyTLSKey:  keyPEM,
+		},
+	}
+	pg := &trackingClient{
+		cfg:       tlsReadyConfig(),
+		databases: map[string]bool{"analytics": true},
+	}
+
+	secret, err := databaseclaim.DatabaseProvisioner{
+		Client:            fakeClient(t, issuer, issuance),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(pg.createdRoles).To(Equal([]string{role}))
+	g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
+	g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
+	g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
+	g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
+	g.Expect(string(secret.Data[postgres.SecretKeyUser])).To(Equal(role))
+}
+
+func TestEnsure_ClientCertificateWaitsForIssuanceSecret(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+	pg := &trackingClient{
+		cfg:       tlsReadyConfig(),
+		databases: map[string]bool{"analytics": true},
+	}
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client: fakeClient(t, certManagerUnstructured(
+			gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{}))
+	g.Expect(pg.createdRoles).To(Equal([]string{role}))
+}
+
+func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+	certPEM, keyPEM := tlsPairForRole(t, role)
+	existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
+	dbcontroller.ApplyClientCertificateCredentials(
+		existing, tlsReadyConfig(), role, certPEM, keyPEM, "analytics", claim.UID)
+	pg := &trackingClient{
+		cfg:       tlsReadyConfig(),
+		databases: map[string]bool{"analytics": true},
+		roles:     map[string]bool{role: true},
+	}
+
+	secret, err := databaseclaim.DatabaseProvisioner{
+		Client: fakeClient(t, existing, certManagerUnstructured(
+			gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(pg.createdRoles).To(BeEmpty())
+	g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
+	g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
+}
+
+func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	pg := &trackingClient{
+		cfg:       tlsReadyConfig(),
+		databases: map[string]bool{"analytics": true},
+	}
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client: fakeClient(t),
+		Claim:  claim,
+		Provider: &infraApi.DatabaseProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "rhai-db"},
+			Spec: infraApi.DatabaseProviderSpec{
+				Type:     infraApi.ProviderTypeInternal,
+				Internal: &infraApi.InternalProviderSpec{TLS: &infraApi.InternalProviderTLSSpec{}},
+			},
+		},
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).To(MatchError(claimerrors.ClientCertificateNotSupported{
+		Provider: "rhai-db",
+		Detail:   "spec.internal.clientAuth is not set",
+	}))
+	g.Expect(pg.createdRoles).To(BeEmpty())
+}
+
 func testDBClientFactory(pg *trackingClient) postgres.ClientFactory {
 	return func(_ context.Context, cfg postgres.Config) (postgres.Client, error) {
 		return &trackingClient{
@@ -617,6 +753,63 @@ func providerConfig() postgres.Config {
 		User:   "postgres",
 		DBName: "postgres",
 	}
+}
+
+func clientCertClaim() *infraApi.DatabaseClaim {
+	claim := sampleClaim("analytics")
+	claim.UID = "550e8400-e29b-41d4-a716-446655440000"
+	claim.Spec.Auth = &infraApi.DatabaseClaimAuthSpec{
+		Method: infraApi.DatabaseClaimAuthClientCertificate,
+	}
+	return claim
+}
+
+func internalClientAuthProvider() *infraApi.DatabaseProvider {
+	return &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeInternal,
+			Internal: &infraApi.InternalProviderSpec{
+				Namespace:  "opendatahub-db",
+				TLS:        &infraApi.InternalProviderTLSSpec{},
+				ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+			},
+		},
+	}
+}
+
+func tlsReadyConfig() postgres.Config {
+	cfg := providerConfig()
+	cfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
+	return cfg
+}
+
+func certManagerUnstructured(kind schema.GroupVersionKind, name, namespace string) *unstructured.Unstructured {
+	obj := &unstructured.Unstructured{Object: map[string]any{}}
+	obj.SetGroupVersionKind(kind)
+	obj.SetName(name)
+	obj.SetNamespace(namespace)
+	return obj
+}
+
+func tlsPairForRole(t *testing.T, role string) (certPEM, keyPEM []byte) {
+	t.Helper()
+	g := NewWithT(t)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: role},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	return certPEM, keyPEM
 }
 
 func fakeClient(t *testing.T, objs ...client.Object) client.Client {

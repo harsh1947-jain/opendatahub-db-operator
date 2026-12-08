@@ -131,6 +131,19 @@ spec:
   access: ReadWrite
 ```
 
+Password authentication is the default. For a client-certificate login, the bound
+provider must opt in with `clientAuth`, and the claim sets:
+
+```yaml
+spec:
+  database: app
+  auth:
+    method: ClientCertificate
+```
+
+`auth.method` cannot change after the claim is created. The Secret then omits
+`password` and includes `tls.crt`/`tls.key` with `sslmode=verify-full`.
+
 Apply the claim and check its `Provisioned` condition. The operator writes connection credentials to
 a Secret in the claim's namespace; by default, the Secret has the same name as the claim:
 

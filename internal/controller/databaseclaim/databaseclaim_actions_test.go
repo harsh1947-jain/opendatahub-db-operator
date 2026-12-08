@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -335,6 +336,53 @@ func TestSchemaClaimAPIUnavailable(t *testing.T) {
 	))).To(BeFalse(), "Forbidden is a real misconfiguration and should retry")
 }
 
+func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
+	g := NewWithT(t)
+
+	provider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeInternal,
+			Internal: &infraApi.InternalProviderSpec{
+				Namespace:  "database-system",
+				TLS:        &infraApi.InternalProviderTLSSpec{},
+				ClientAuth: &infraApi.InternalProviderClientAuthSpec{},
+			},
+		},
+		Status: infraApi.DatabaseProviderStatus{
+			Status: fwapi.Status{
+				Conditions: []fwapi.Condition{{
+					Type:   "Reachable",
+					Status: metav1.ConditionTrue,
+				}},
+			},
+		},
+	}
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"},
+		Spec: infraApi.DatabaseClaimSpec{
+			Provider: infraApi.ProviderRef{Name: "rhai-db"},
+			Database: "analytics",
+			Auth:     &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+		Status: infraApi.DatabaseClaimStatus{Provider: "rhai-db"},
+	}
+
+	cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(provider, claim).Build()
+	m := &Controller{Options: Options{
+		cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
+	}}
+
+	err := m.provisionAction(context.Background(), claimTestRequest(t, cli, claim))
+	g.Expect(err).To(HaveOccurred())
+	var stop odherrors.StopError
+	g.Expect(errors.As(err, &stop)).To(BeTrue())
+	g.Expect(stop.RequeueAfter()).To(Equal(m.retryInterval()))
+	provisioned := conditions.FindStatusCondition(claim, ConditionProvisioned)
+	g.Expect(provisioned).NotTo(BeNil())
+	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonCertManagerUnavailable))
+}
+
 func TestCleanupAction_DeletesCredentialsSecret(t *testing.T) {
 	g := NewWithT(t)
 	claim, provider, adminSecret := cleanupFixtures()
@@ -436,6 +484,34 @@ func TestCleanupAction_SkipsForeignOwnedSecretWithForgedStamp(t *testing.T) {
 	got := &corev1.Secret{}
 	g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(credSecret), got)).To(Succeed(),
 		"a Secret owned by another controller must never be deleted, forged stamp or not")
+}
+
+func TestCleanupAction_DeletesClientCertificate(t *testing.T) {
+	g := NewWithT(t)
+	claim, provider, adminSecret := cleanupFixtures()
+	claim.Spec.Auth = &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate}
+	provider.Spec.Internal.TLS = &infraApi.InternalProviderTLSSpec{}
+	provider.Spec.Internal.ClientAuth = &infraApi.InternalProviderClientAuthSpec{}
+	cert := dbcontroller.DesiredClientCertificate(claim, dbcontroller.ClientCertificateIssuer{
+		Namespace: "database-system",
+		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
+	})
+	credSecret := ownedCredentialsSecret(t, claim)
+	cli := fakeCleanupClient(t, provider, adminSecret, claim, credSecret, cert)
+
+	err := newCleanupController(&cleanupPG{databases: map[string]bool{"analytics": true}}).cleanupAction(
+		context.Background(),
+		claimTestRequest(t, cli, claim),
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(cert.GroupVersionKind())
+	err = cli.Get(context.Background(), client.ObjectKeyFromObject(cert), got)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "issuance Certificate must be deleted, got: %v", err)
+	secret := &corev1.Secret{}
+	err = cli.Get(context.Background(), client.ObjectKeyFromObject(credSecret), secret)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "credentials Secret must still be deleted, got: %v", err)
 }
 
 func TestCleanupAction_SkipsCredentialsSecretOwnedByOtherClaim(t *testing.T) {

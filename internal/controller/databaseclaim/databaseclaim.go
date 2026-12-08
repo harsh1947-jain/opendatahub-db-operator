@@ -25,11 +25,13 @@ import (
 
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/actions/deploy"
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/conditions"
+	dependentpred "github.com/opendatahub-io/odh-platform-utilities/framework/controller/predicates/dependent"
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/predicates/hash"
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/reconciler"
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
 	moduleconfig "github.com/opendatahub-io/opendatahub-db-operator/pkg/config"
 	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	resourcelabels "github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
 )
 
@@ -82,6 +84,19 @@ func NewReconciler(ctx context.Context, mgr ctrl.Manager, cfg *moduleconfig.Conf
 			hash.Updated(),
 			dbcontroller.OwnerReferencesChanged(),
 		))).
+		// Issuance Certificates/Secrets are not ownerRef-linked; labels map them.
+		WatchesGVK(gvk.CertManagerCertificate,
+			reconciler.Dynamic(reconciler.CrdExists(gvk.CertManagerCertificate)),
+			reconciler.WithPredicates(dependentpred.New(dependentpred.WithWatchStatus(true))),
+			reconciler.WithEventMapper(dbcontroller.MapLabeledResourceToDatabaseClaim),
+		).
+		Watches(&corev1.Secret{},
+			reconciler.WithPredicates(predicate.And(
+				dbcontroller.DatabaseClaimLabeled(),
+				hash.Updated(),
+			)),
+			reconciler.WithEventMapper(dbcontroller.MapLabeledResourceToDatabaseClaim),
+		).
 		WithReconcilerOpts(
 			reconciler.WithRelease(m.platformRelease),
 			reconciler.WithDefaultRequeueAfter(retryInterval(cfg)),

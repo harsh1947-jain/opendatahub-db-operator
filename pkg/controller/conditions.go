@@ -35,4 +35,6 @@ const (
 	ReasonClientCertificateTLSNotReady  = "ClientCertificateTLSNotReady"
 	ReasonIssuerNotFound                = "IssuerNotFound"
 	ReasonCertManagerUnavailable        = "CertManagerUnavailable"
+	ReasonCertificateNotReady           = "CertificateNotReady"
+	ReasonCertificateInvalid            = "CertificateInvalid"
 )

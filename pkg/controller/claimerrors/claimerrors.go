@@ -181,3 +181,24 @@ type CertManagerUnavailable struct{}
 func (e CertManagerUnavailable) Error() string {
 	return "client certificates require cert-manager, but its CRDs are not installed"
 }
+
+// CertificateNotReady is returned when the cert-manager Certificate has not
+// produced a usable tls.crt/tls.key pair yet.
+type CertificateNotReady struct{}
+
+func (e CertificateNotReady) Error() string {
+	return "client certificate is not ready"
+}
+
+// CertificateInvalid is returned when issuance material cannot be published
+// (mismatched pair, wrong CN, or expired leaf).
+type CertificateInvalid struct {
+	Detail string
+}
+
+func (e CertificateInvalid) Error() string {
+	if e.Detail == "" {
+		return "client certificate is invalid"
+	}
+	return "client certificate is invalid: " + e.Detail
+}
