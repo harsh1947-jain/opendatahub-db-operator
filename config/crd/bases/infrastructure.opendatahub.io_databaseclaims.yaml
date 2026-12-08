@@ -53,6 +53,9 @@ spec:
               removed or when it is first added; these Spec-level presence rules close
               both gaps so a field cannot be cleared or introduced after create (same
               pattern as SchemaClaimSpec).
+
+              Auth compares effective values so omitted auth equals Password: a claim
+              cannot switch between Password and ClientCertificate after create.
             properties:
               access:
                 default: ReadWrite
@@ -65,6 +68,23 @@ spec:
                 x-kubernetes-validations:
                 - message: access is immutable once set
                   rule: self == oldSelf
+              auth:
+                description: |-
+                  Auth selects how the claim credentials authenticate to PostgreSQL.
+                  Omitted auth (or method Password) keeps the password credential contract.
+                  ClientCertificate is an explicit opt-in. The effective method is immutable
+                  after create so a claim cannot switch authentication modes.
+                properties:
+                  method:
+                    default: Password
+                    description: |-
+                      Method selects the authentication mode. Password is the default.
+                      ClientCertificate is an explicit opt-in.
+                    enum:
+                    - Password
+                    - ClientCertificate
+                    type: string
+                type: object
               database:
                 description: |-
                   Database selects the target database for the claim. When omitted, the
@@ -188,6 +208,10 @@ spec:
             - message: provider selection cannot be added or removed after claim creation
               rule: (!has(oldSelf.provider) || (!has(oldSelf.provider.name) && !has(oldSelf.provider.selector)))
                 == (!has(self.provider) || (!has(self.provider.name) && !has(self.provider.selector)))
+            - message: auth.method is immutable once the claim is created
+              rule: '(has(self.auth) && has(self.auth.method) ? self.auth.method :
+                ''Password'') == (has(oldSelf.auth) && has(oldSelf.auth.method) ?
+                oldSelf.auth.method : ''Password'')'
           status:
             description: |-
               DatabaseClaimStatus defines the observed state of DatabaseClaim. Phase

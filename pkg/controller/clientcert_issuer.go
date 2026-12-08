@@ -1,0 +1,245 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"maps"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
+)
+
+const clusterIssuerKind = "ClusterIssuer"
+
+// ClientCertificateIssuer is the cert-manager Issuer a ClientCertificate
+// DatabaseClaim should request from, and the namespace where that Certificate
+// is created.
+type ClientCertificateIssuer struct {
+	Namespace string
+	IssuerRef infraApi.CertManagerIssuerRef
+}
+
+// ResolveClientCertificateIssuer returns the issuance namespace and issuer
+// for a ClientCertificate claim against provider. Password claims must not
+// call this. A missing clientAuth opt-in or missing Internal server TLS is
+// ClientCertificateNotSupported.
+func ResolveClientCertificateIssuer(
+	provider *infraApi.DatabaseProvider,
+	operatorNamespace string,
+) (ClientCertificateIssuer, error) {
+	if provider == nil {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Detail: "no DatabaseProvider is bound",
+		}
+	}
+
+	switch provider.Spec.Type {
+	case infraApi.ProviderTypeInternal:
+		return resolveInternalClientCertificateIssuer(provider, operatorNamespace)
+	case infraApi.ProviderTypeExternal:
+		return resolveExternalClientCertificateIssuer(provider, operatorNamespace)
+	default:
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   fmt.Sprintf("unsupported provider type %q", provider.Spec.Type),
+		}
+	}
+}
+
+func resolveInternalClientCertificateIssuer(
+	provider *infraApi.DatabaseProvider,
+	operatorNamespace string,
+) (ClientCertificateIssuer, error) {
+	internal := provider.Spec.Internal
+	if internal == nil {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "spec.internal is required",
+		}
+	}
+	if internal.ClientAuth == nil {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "spec.internal.clientAuth is not set",
+		}
+	}
+	if internal.TLS == nil {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "server TLS is not enabled",
+		}
+	}
+
+	return ClientCertificateIssuer{
+		Namespace: InternalNamespace(provider, operatorNamespace),
+		IssuerRef: normalizeIssuerRef(infraApi.CertManagerIssuerRef{
+			Name: InternalClientCAIssuerName(provider.Name),
+		}),
+	}, nil
+}
+
+func resolveExternalClientCertificateIssuer(
+	provider *infraApi.DatabaseProvider,
+	operatorNamespace string,
+) (ClientCertificateIssuer, error) {
+	external := provider.Spec.External
+	if external == nil {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "spec.external is required",
+		}
+	}
+	if external.ClientAuth == nil {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "spec.external.clientAuth is not set",
+		}
+	}
+	if external.ClientAuth.IssuerRef.Name == "" {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "spec.external.clientAuth.issuerRef.name is required",
+		}
+	}
+
+	return ClientCertificateIssuer{
+		Namespace: operatorNamespace,
+		IssuerRef: normalizeIssuerRef(external.ClientAuth.IssuerRef),
+	}, nil
+}
+
+func normalizeIssuerRef(ref infraApi.CertManagerIssuerRef) infraApi.CertManagerIssuerRef {
+	if ref.Kind == "" {
+		ref.Kind = gvk.CertManagerIssuer.Kind
+	}
+	if ref.Group == "" {
+		ref.Group = gvk.CertManagerIssuer.Group
+	}
+	return ref
+}
+
+func issuerGVK(ref infraApi.CertManagerIssuerRef) schema.GroupVersionKind {
+	return schema.GroupVersionKind{
+		Group:   ref.Group,
+		Version: gvk.CertManagerIssuer.Version,
+		Kind:    ref.Kind,
+	}
+}
+
+// RequireClientCertificateServerTrust reports whether cfg can back
+// sslmode=verify-full (server ca.crt present). Opted-in providers that are
+// still provisioning TLS return ClientCertificateTLSNotReady so the claim waits.
+func RequireClientCertificateServerTrust(providerName string, cfg postgres.Config) error {
+	verifyFull := cfg
+	verifyFull.SSLMode = postgres.SSLModeVerifyFull
+	if verifyFull.TLSReady() {
+		return nil
+	}
+	return claimerrors.ClientCertificateTLSNotReady{Provider: providerName}
+}
+
+// GetClientCertificateIssuer loads the resolved Issuer or ClusterIssuer.
+// NotFound becomes IssuerNotFound so the claim can wait and requeue.
+func GetClientCertificateIssuer(
+	ctx context.Context,
+	reader client.Reader,
+	resolved ClientCertificateIssuer,
+) error {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(issuerGVK(resolved.IssuerRef))
+
+	key := client.ObjectKey{Name: resolved.IssuerRef.Name}
+	if resolved.IssuerRef.Kind != clusterIssuerKind {
+		key.Namespace = resolved.Namespace
+	}
+
+	err := reader.Get(ctx, key, obj)
+	if apierrors.IsNotFound(err) {
+		return claimerrors.IssuerNotFound{
+			Name:      resolved.IssuerRef.Name,
+			Namespace: key.Namespace,
+			Kind:      resolved.IssuerRef.Kind,
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("getting %s %q: %w", resolved.IssuerRef.Kind, key.String(), err)
+	}
+	return nil
+}
+
+// DesiredClientCertificate is the cert-manager Certificate for a
+// ClientCertificate DatabaseClaim. It has no ownerRef: the object lives in
+// the issuance namespace, which may differ from the claim namespace.
+func DesiredClientCertificate(
+	claim *infraApi.DatabaseClaim,
+	issuer ClientCertificateIssuer,
+) *unstructured.Unstructured {
+	if claim == nil || claim.UID == "" || issuer.Namespace == "" || issuer.IssuerRef.Name == "" {
+		return nil
+	}
+
+	name := ClientCertificateName(claim.UID)
+	ref := normalizeIssuerRef(issuer.IssuerRef)
+	claimLabels := map[string]any{
+		labels.ManagedBy:      labels.ManagedByValue,
+		labels.ClaimNamespace: claim.Namespace,
+		labels.ClaimName:      claim.Name,
+		labels.ClaimUID:       string(claim.UID),
+	}
+
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": gvk.CertManagerCertificate.GroupVersion().String(),
+		"kind":       gvk.CertManagerCertificate.Kind,
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": issuer.Namespace,
+			"labels":    maps.Clone(claimLabels),
+		},
+		"spec": map[string]any{
+			"secretName": name,
+			"secretTemplate": map[string]any{
+				"labels": maps.Clone(claimLabels),
+			},
+			"commonName": RoleNameForClientCertificate(claim.UID),
+			"uris":       []any{clientCertificateURI(claim.UID)},
+			"usages":     []any{"client auth"},
+			"privateKey": map[string]any{
+				"rotationPolicy": "Always",
+			},
+			"issuerRef": map[string]any{
+				"name":  ref.Name,
+				"kind":  ref.Kind,
+				"group": ref.Group,
+			},
+		},
+	}}
+}
+
+func clientCertificateURI(uid types.UID) string {
+	return "urn:opendatahub:databaseclaim:" + string(uid)
+}

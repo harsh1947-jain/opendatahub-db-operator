@@ -120,3 +120,64 @@ func (e ExtensionNotSupported) Error() string {
 		)
 	}
 }
+
+// ClientCertificateNotSupported is returned when a DatabaseClaim requests
+// ClientCertificate authentication but the selected provider is not opted in
+// or cannot serve verify-full client certificates.
+type ClientCertificateNotSupported struct {
+	Provider string
+	Detail   string
+}
+
+func (e ClientCertificateNotSupported) Error() string {
+	if e.Provider == "" {
+		if e.Detail == "" {
+			return "ClientCertificate authentication is not supported by the selected provider"
+		}
+		return fmt.Sprintf("ClientCertificate authentication is not supported: %s", e.Detail)
+	}
+	if e.Detail == "" {
+		return fmt.Sprintf("DatabaseProvider %q does not support ClientCertificate authentication", e.Provider)
+	}
+	return fmt.Sprintf("DatabaseProvider %q does not support ClientCertificate authentication: %s", e.Provider, e.Detail)
+}
+
+// ClientCertificateTLSNotReady is returned when the provider is opted in but
+// the server trust bundle is not yet usable for sslmode=verify-full.
+type ClientCertificateTLSNotReady struct {
+	Provider string
+}
+
+func (e ClientCertificateTLSNotReady) Error() string {
+	if e.Provider == "" {
+		return "provider server TLS is not ready for ClientCertificate authentication"
+	}
+	return fmt.Sprintf("DatabaseProvider %q server TLS is not ready for ClientCertificate authentication", e.Provider)
+}
+
+// IssuerNotFound is returned when the cert-manager Issuer (or ClusterIssuer)
+// resolved from the provider does not exist yet.
+type IssuerNotFound struct {
+	Name      string
+	Namespace string
+	Kind      string
+}
+
+func (e IssuerNotFound) Error() string {
+	kind := e.Kind
+	if kind == "" {
+		kind = "Issuer"
+	}
+	if e.Namespace == "" {
+		return fmt.Sprintf("%s %q not found", kind, e.Name)
+	}
+	return fmt.Sprintf("%s %q not found in namespace %q", kind, e.Name, e.Namespace)
+}
+
+// CertManagerUnavailable is returned when a ClientCertificate claim needs
+// cert-manager but its CRDs are not installed.
+type CertManagerUnavailable struct{}
+
+func (e CertManagerUnavailable) Error() string {
+	return "client certificates require cert-manager, but its CRDs are not installed"
+}

@@ -30,4 +30,9 @@ const (
 	ReasonExtensionNotSupported    = "ExtensionNotSupported"
 	ReasonUserProvisioned          = "UserProvisioned"
 	ReasonSchemaProvisioned        = "SchemaProvisioned"
+
+	ReasonClientCertificateNotSupported = "ClientCertificateNotSupported"
+	ReasonClientCertificateTLSNotReady  = "ClientCertificateTLSNotReady"
+	ReasonIssuerNotFound                = "IssuerNotFound"
+	ReasonCertManagerUnavailable        = "CertManagerUnavailable"
 )

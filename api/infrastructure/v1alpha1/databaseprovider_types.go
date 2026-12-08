@@ -55,6 +55,18 @@ const (
 	ProviderTypeInternal ProviderType = "Internal"
 )
 
+// ExternalProviderClientAuthSpec opts an External provider into serving
+// DatabaseClaims that request ClientCertificate authentication. The
+// administrator configures PostgreSQL client trust and login rules on the
+// endpoint; the operator uses IssuerRef when requesting claim certificates.
+type ExternalProviderClientAuthSpec struct {
+	// IssuerRef names the cert-manager Issuer that issues claim client
+	// certificates this PostgreSQL endpoint trusts. Certificates are created
+	// in the operator's protected issuance namespace.
+	// +kubebuilder:validation:Required
+	IssuerRef CertManagerIssuerRef `json:"issuerRef"`
+}
+
 // ExternalProviderSpec points at an admin-managed PostgreSQL instance this
 // service checks for connectivity but does not manage.
 type ExternalProviderSpec struct {
@@ -71,7 +83,20 @@ type ExternalProviderSpec struct {
 	// +listType=atomic
 	// +kubebuilder:validation:items:Enum=CreateDatabase;CreateSchema
 	Capabilities []ExternalCapability `json:"capabilities,omitempty"`
+
+	// ClientAuth opts this provider into ClientCertificate DatabaseClaims.
+	// When set, IssuerRef must name an Issuer the PostgreSQL endpoint trusts
+	// for client login. Presence of this block is the opt-in; omit it to keep
+	// password-only claims.
+	// +optional
+	ClientAuth *ExternalProviderClientAuthSpec `json:"clientAuth,omitempty"`
 }
+
+// InternalProviderClientAuthSpec opts an Internal provider into serving
+// DatabaseClaims that request ClientCertificate authentication. Presence of
+// this block enables the opt-in; an empty object is valid. Issuer creation and
+// PostgreSQL client-trust wiring are separate work.
+type InternalProviderClientAuthSpec struct{}
 
 type CertManagerIssuerRef struct {
 	// Name is the metadata.name of the referenced issuer.
@@ -173,6 +198,13 @@ type InternalProviderSpec struct {
 	// field opts into TLS; an empty object uses controller defaults.
 	// +optional
 	TLS *InternalProviderTLSSpec `json:"tls,omitempty"`
+
+	// ClientAuth opts this provider into ClientCertificate DatabaseClaims.
+	// Presence of this block enables the opt-in; an empty object is valid.
+	// Requires server TLS. Issuer and PostgreSQL client-trust wiring are
+	// separate work.
+	// +optional
+	ClientAuth *InternalProviderClientAuthSpec `json:"clientAuth,omitempty"`
 
 	// Extensions lists PostgreSQL extensions to make available inside the
 	// internal instance. Cannot be changed after provider creation.

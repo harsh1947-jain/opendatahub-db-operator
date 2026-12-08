@@ -212,7 +212,7 @@ func (m *Controller) cleanupAction(ctx context.Context, rr *odhtypes.Reconciliat
 	// deletion even when DatabaseService is absent and cannot prune.
 	dbmetrics.DeleteClaimProvisioned(infraApi.DatabaseClaimKind, obj.Namespace, obj.Name)
 
-	role := dbcontroller.RoleNameFor(obj.Namespace, obj.Name)
+	role := dbcontroller.RoleNameForDatabaseClaim(obj)
 
 	// Never drop the finalizer while cleanup fails. A timed grace release would
 	// leave an enabled LOGIN role (and password) behind if PostgreSQL is down
@@ -325,7 +325,7 @@ func deleteClaimCredentialsSecret(ctx context.Context, cli client.Client, claim 
 	// still proves the content is this claim's. RejectForeignCredentialsSecret
 	// shares the ownership rule with provisioning, so a Secret owned by
 	// another controller is never deleted here, forged stamp or not.
-	role := dbcontroller.RoleNameFor(claim.Namespace, claim.Name)
+	role := dbcontroller.RoleNameForDatabaseClaim(claim)
 	if dbcontroller.RejectForeignCredentialsSecret(secret, claim.UID, role) != nil {
 		return nil
 	}
