@@ -259,10 +259,13 @@ func (p DatabaseProvisioner) publishClientCertificateCredentials(
 		err = dbcontroller.ValidateClientCertificatePair(certPEM, keyPEM, role)
 	}
 	if err != nil {
-		if clientCertificateSecretUsable(secret, p.Claim.UID, role) {
-			return nil
+		if !clientCertificateSecretUsable(secret, p.Claim.UID, role) {
+			return err
 		}
-		return err
+		// Keep the usable pair, but rewrite connection fields so host/port/CA
+		// and sslmode cannot drift while issuance is temporarily unavailable.
+		certPEM = secret.Data[postgres.SecretKeyTLSCert]
+		keyPEM = secret.Data[postgres.SecretKeyTLSKey]
 	}
 	dbcontroller.ApplyClientCertificateCredentials(secret, p.ProviderConfig, role, certPEM, keyPEM, database, p.Claim.UID)
 	return nil

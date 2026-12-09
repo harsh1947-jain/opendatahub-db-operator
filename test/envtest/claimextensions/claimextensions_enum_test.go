@@ -159,6 +159,40 @@ func TestDatabaseClaimAuthMethod_EffectiveValueIsImmutable(t *testing.T) {
 	g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "switching back to Password must be rejected, got: %v", err)
 	g.Expect(err.Error()).To(ContainSubstring("auth.method"))
 
+	gvk := infraApi.GroupVersion.WithKind(infraApi.DatabaseClaimKind)
+
+	certObj := &unstructured.Unstructured{}
+	certObj.SetGroupVersionKind(gvk)
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(cert), certObj)).To(Succeed())
+	unstructured.RemoveNestedField(certObj.Object, "spec")
+	err = cli.Update(ctx, certObj)
+	g.Expect(apierrors.IsInvalid(err)).To(BeTrue(),
+		"removing spec from a ClientCertificate claim must be rejected, got: %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("auth.method"))
+
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(cert), certObj)).To(Succeed())
+	g.Expect(unstructured.SetNestedMap(certObj.Object, map[string]any{}, "spec")).To(Succeed())
+	err = cli.Update(ctx, certObj)
+	g.Expect(apierrors.IsInvalid(err)).To(BeTrue(),
+		"clearing spec on a ClientCertificate claim must be rejected, got: %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("auth.method"))
+
+	// Introducing ClientCertificate on a Password claim by adding spec must fail.
+	passwordObj := &unstructured.Unstructured{}
+	passwordObj.SetGroupVersionKind(gvk)
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(omit), passwordObj)).To(Succeed())
+	unstructured.RemoveNestedField(passwordObj.Object, "spec")
+	g.Expect(cli.Update(ctx, passwordObj)).To(Succeed(),
+		"removing spec from a Password claim must remain valid")
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(omit), passwordObj)).To(Succeed())
+	g.Expect(unstructured.SetNestedMap(passwordObj.Object, map[string]any{
+		"auth": map[string]any{"method": string(infraApi.DatabaseClaimAuthClientCertificate)},
+	}, "spec")).To(Succeed())
+	err = cli.Update(ctx, passwordObj)
+	g.Expect(apierrors.IsInvalid(err)).To(BeTrue(),
+		"introducing ClientCertificate via spec must be rejected, got: %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("auth.method"))
+
 	// SchemaClaim has no auth field; the apiserver drops it.
 	schema := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": infraApi.GroupVersion.String(),

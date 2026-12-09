@@ -660,13 +660,21 @@ func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
 	certPEM, keyPEM := tlsPairForRole(t, role)
 	existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
+	oldCfg := tlsReadyConfig()
+	oldCfg.Host = "old-host.example"
+	oldCfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nold-ca\n-----END CERTIFICATE-----"
 	dbcontroller.ApplyClientCertificateCredentials(
-		existing, tlsReadyConfig(), role, certPEM, keyPEM, "analytics", claim.UID)
+		existing, oldCfg, role, certPEM, keyPEM, "analytics", claim.UID)
+	existing.Data[postgres.SecretKeyPassword] = []byte("stale-password")
+	existing.Data[postgres.SecretKeySSLMode] = []byte(postgres.SSLModeDisable)
 	pg := &trackingClient{
 		cfg:       tlsReadyConfig(),
 		databases: map[string]bool{"analytics": true},
 		roles:     map[string]bool{role: true},
 	}
+	newCfg := tlsReadyConfig()
+	newCfg.Host = "new-host.example"
+	newCfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nnew-ca\n-----END CERTIFICATE-----"
 
 	secret, err := databaseclaim.DatabaseProvisioner{
 		Client: fakeClient(t, existing, certManagerUnstructured(
@@ -674,7 +682,7 @@ func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
-		ProviderConfig:    tlsReadyConfig(),
+		ProviderConfig:    newCfg,
 		ClientFactory:     testDBClientFactory(pg),
 		OperatorNamespace: "odh-db-operator-system",
 	}.Ensure(context.Background())
@@ -683,6 +691,10 @@ func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	g.Expect(pg.createdRoles).To(BeEmpty())
 	g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
 	g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
+	g.Expect(string(secret.Data[postgres.SecretKeyHost])).To(Equal("new-host.example"))
+	g.Expect(string(secret.Data[postgres.SecretKeyCA])).To(Equal(newCfg.SSLRootCert))
+	g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
+	g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
 }
 
 func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {

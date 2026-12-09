@@ -143,7 +143,9 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 			Labels: map[string]string{
 				resourcelabels.ManagedBy:      resourcelabels.ManagedByValue,
 				resourcelabels.ClaimNamespace: claimNS,
-				resourcelabels.ClaimName:      claimName,
+			},
+			Annotations: map[string]string{
+				resourcelabels.ClaimName: claimName,
 			},
 		},
 		Data: map[string][]byte{

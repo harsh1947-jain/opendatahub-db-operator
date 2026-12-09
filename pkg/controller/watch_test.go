@@ -40,10 +40,10 @@ import (
 func TestDatabaseClaimLabeled(t *testing.T) {
 	g := NewWithT(t)
 	pred := controller.DatabaseClaimLabeled()
-	labeled := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
-		labels.ClaimNamespace: "app",
-		labels.ClaimName:      "analytics",
-	}}}
+	labeled := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Labels:      map[string]string{labels.ClaimNamespace: "app"},
+		Annotations: map[string]string{labels.ClaimName: "analytics"},
+	}}
 	plain := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "creds"}}
 
 	g.Expect(pred.Create(event.TypedCreateEvent[client.Object]{Object: labeled})).To(BeTrue())
@@ -58,12 +58,10 @@ func TestMapLabeledResourceToDatabaseClaim(t *testing.T) {
 
 	labeled := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "cc-uid",
-			Namespace: "opendatahub-db",
-			Labels: map[string]string{
-				labels.ClaimNamespace: "app",
-				labels.ClaimName:      "analytics",
-			},
+			Name:        "cc-uid",
+			Namespace:   "opendatahub-db",
+			Labels:      map[string]string{labels.ClaimNamespace: "app"},
+			Annotations: map[string]string{labels.ClaimName: "analytics"},
 		},
 	}
 	g.Expect(controller.MapLabeledResourceToDatabaseClaim(context.Background(), labeled)).To(Equal(

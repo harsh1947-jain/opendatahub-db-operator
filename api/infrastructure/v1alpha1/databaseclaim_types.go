@@ -81,16 +81,13 @@ type DatabaseClaimAuthSpec struct {
 // Field-level self == oldSelf rules do not run when an optional field is
 // removed or when it is first added; these Spec-level presence rules close
 // both gaps so a field cannot be cleared or introduced after create (same
-// pattern as SchemaClaimSpec).
-//
-// Auth compares effective values so omitted auth equals Password: a claim
-// cannot switch between Password and ClientCertificate after create.
+// pattern as SchemaClaimSpec). Auth.method immutability lives on DatabaseClaim
+// so it still runs when the optional spec is removed.
 //
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.secretName) == has(self.secretName)",message="secretName cannot be added or removed after claim creation"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.database) == has(self.database)",message="database cannot be added or removed after claim creation"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.extensions) == has(self.extensions)",message="extensions cannot be added or removed after claim creation"
 // +kubebuilder:validation:XValidation:rule="(!has(oldSelf.provider) || (!has(oldSelf.provider.name) && !has(oldSelf.provider.selector))) == (!has(self.provider) || (!has(self.provider.name) && !has(self.provider.selector)))",message="provider selection cannot be added or removed after claim creation"
-// +kubebuilder:validation:XValidation:rule="(has(self.auth) && has(self.auth.method) ? self.auth.method : 'Password') == (has(oldSelf.auth) && has(oldSelf.auth.method) ? oldSelf.auth.method : 'Password')",message="auth.method is immutable once the claim is created"
 type DatabaseClaimSpec struct {
 	// Provider selects the DatabaseProvider to provision against. Omission
 	// selects the DatabaseService default provider.
@@ -188,13 +185,19 @@ type DatabaseClaimStatus struct {
 // +kubebuilder:resource:scope=Namespaced
 // +kubebuilder:printcolumn:name="Database",type=string,JSONPath=`.status.database`,description="Database"
 // +kubebuilder:printcolumn:name="Provisioned",type=string,JSONPath=`.status.conditions[?(@.type=="Provisioned")].status`,description="Provisioned"
+// +kubebuilder:validation:XValidation:rule="(has(self.spec) && has(self.spec.auth) && has(self.spec.auth.method) ? self.spec.auth.method : 'Password') == (has(oldSelf.spec) && has(oldSelf.spec.auth) && has(oldSelf.spec.auth.method) ? oldSelf.spec.auth.method : 'Password')",message="auth.method is immutable once the claim is created"
 
 // DatabaseClaim is the Schema for the databaseclaims API.
+//
+// Auth compares effective values so omitted or absent spec equals Password:
+// a claim cannot switch between Password and ClientCertificate after create,
+// including by removing the entire optional spec.
 type DatabaseClaim struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   DatabaseClaimSpec   `json:"spec,omitempty"`
+	Spec DatabaseClaimSpec `json:"spec,omitempty"`
+
 	Status DatabaseClaimStatus `json:"status,omitempty"`
 }
 

@@ -211,22 +211,27 @@ func DesiredClientCertificate(
 	claimLabels := map[string]any{
 		labels.ManagedBy:      labels.ManagedByValue,
 		labels.ClaimNamespace: claim.Namespace,
-		labels.ClaimName:      claim.Name,
 		labels.ClaimUID:       string(claim.UID),
+	}
+	// Claim names may exceed the 63-character label-value limit.
+	claimAnnotations := map[string]any{
+		labels.ClaimName: claim.Name,
 	}
 
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": gvk.CertManagerCertificate.GroupVersion().String(),
 		"kind":       gvk.CertManagerCertificate.Kind,
 		"metadata": map[string]any{
-			"name":      name,
-			"namespace": issuer.Namespace,
-			"labels":    maps.Clone(claimLabels),
+			"name":        name,
+			"namespace":   issuer.Namespace,
+			"labels":      maps.Clone(claimLabels),
+			"annotations": maps.Clone(claimAnnotations),
 		},
 		"spec": map[string]any{
 			"secretName": name,
 			"secretTemplate": map[string]any{
-				"labels": maps.Clone(claimLabels),
+				"labels":      maps.Clone(claimLabels),
+				"annotations": maps.Clone(claimAnnotations),
 			},
 			"commonName": RoleNameForClientCertificate(claim.UID),
 			"uris":       []any{clientCertificateURI(claim.UID)},

@@ -37,30 +37,28 @@ import (
 )
 
 // MapLabeledResourceToDatabaseClaim enqueues the DatabaseClaim named by
-// claim-namespace / claim-name labels. Used for cert-manager Certificates and
-// issuance Secrets that cannot use ownerRef.
+// claim-namespace label and claim-name annotation. Used for cert-manager
+// Certificates and issuance Secrets that cannot use ownerRef.
 func MapLabeledResourceToDatabaseClaim(_ context.Context, obj client.Object) []reconcile.Request {
 	if obj == nil {
 		return nil
 	}
-	l := obj.GetLabels()
-	ns, name := l[labels.ClaimNamespace], l[labels.ClaimName]
+	ns, name := obj.GetLabels()[labels.ClaimNamespace], obj.GetAnnotations()[labels.ClaimName]
 	if ns == "" || name == "" {
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
 }
 
-// DatabaseClaimLabeled matches objects that carry both claim identity labels.
-// The issuance Secret watch uses it so credential Secret updates, which Owns
-// already handles, are not hashed or mapped.
+// DatabaseClaimLabeled matches objects that carry claim identity (namespace
+// label and name annotation). The issuance Secret watch uses it so credential
+// Secret updates, which Owns already handles, are not hashed or mapped.
 func DatabaseClaimLabeled() predicate.Predicate {
 	labeled := func(obj client.Object) bool {
 		if obj == nil {
 			return false
 		}
-		l := obj.GetLabels()
-		return l[labels.ClaimNamespace] != "" && l[labels.ClaimName] != ""
+		return obj.GetLabels()[labels.ClaimNamespace] != "" && obj.GetAnnotations()[labels.ClaimName] != ""
 	}
 	return predicate.Funcs{
 		CreateFunc: func(e event.TypedCreateEvent[client.Object]) bool { return labeled(e.Object) },

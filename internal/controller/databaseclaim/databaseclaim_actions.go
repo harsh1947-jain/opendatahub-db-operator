@@ -360,6 +360,14 @@ func (m *Controller) addClientCertificate(
 
 func (m *Controller) stopClientCertificate(rr *odhtypes.ReconciliationRequest, err error) error {
 	reason, apply, terminal := clientCertificateOutcome(err)
+	// Unclassified errors (e.g. Forbidden while checking CRDs) must not be
+	// dropped: finishClientCertificateProvision falls through to the generic
+	// handler, but this gate wrapper is the only return path.
+	if err != nil && reason == "" {
+		dbcontroller.MarkClaimProvisioned(rr, metav1.ConditionFalse,
+			conditions.WithError(err))
+		return err
+	}
 	return m.stopClientCertificateOutcome(rr, err, reason, apply, terminal)
 }
 
@@ -432,9 +440,13 @@ func deleteClientCertificate(
 	if dbcontroller.EffectiveAuthMethod(claim) != infraApi.DatabaseClaimAuthClientCertificate {
 		return nil
 	}
+	// Issuance location does not depend on the current clientAuth/TLS opt-in.
+	// Internal Certificates live in InternalNamespace; External in the operator
+	// namespace. Resolve would fail after clientAuth is removed and leak the
+	// Certificate in the provider namespace.
 	ns := operatorNamespace
-	if issuer, err := dbcontroller.ResolveClientCertificateIssuer(provider, operatorNamespace); err == nil {
-		ns = issuer.Namespace
+	if provider != nil && provider.Spec.Type == infraApi.ProviderTypeInternal {
+		ns = dbcontroller.InternalNamespace(provider, operatorNamespace)
 	}
 	if ns == "" || claim.UID == "" {
 		return nil

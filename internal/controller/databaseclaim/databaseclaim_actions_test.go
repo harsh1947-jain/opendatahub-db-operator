@@ -383,6 +383,29 @@ func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
 	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonCertManagerUnavailable))
 }
 
+func TestStopClientCertificate_ReportsUnclassifiedError(t *testing.T) {
+	g := NewWithT(t)
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"},
+		Spec: infraApi.DatabaseClaimSpec{
+			Auth: &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+	}
+	cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(claim).Build()
+	rr := claimTestRequest(t, cli, claim)
+	m := &Controller{Options: Options{
+		cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
+	}}
+
+	lookupErr := fmt.Errorf("checking cert-manager availability: forbidden")
+	err := m.stopClientCertificate(rr, lookupErr)
+	g.Expect(err).To(MatchError(lookupErr))
+	provisioned := conditions.FindStatusCondition(claim, ConditionProvisioned)
+	g.Expect(provisioned).NotTo(BeNil())
+	g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(provisioned.Message).To(ContainSubstring("forbidden"))
+}
+
 func TestCleanupAction_DeletesCredentialsSecret(t *testing.T) {
 	g := NewWithT(t)
 	claim, provider, adminSecret := cleanupFixtures()
@@ -512,6 +535,29 @@ func TestCleanupAction_DeletesClientCertificate(t *testing.T) {
 	secret := &corev1.Secret{}
 	err = cli.Get(context.Background(), client.ObjectKeyFromObject(credSecret), secret)
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "credentials Secret must still be deleted, got: %v", err)
+}
+
+func TestCleanupAction_DeletesClientCertificateAfterClientAuthRemoved(t *testing.T) {
+	g := NewWithT(t)
+	claim, provider, adminSecret := cleanupFixtures()
+	claim.Spec.Auth = &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate}
+	cert := dbcontroller.DesiredClientCertificate(claim, dbcontroller.ClientCertificateIssuer{
+		Namespace: "database-system",
+		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
+	})
+	cli := fakeCleanupClient(t, provider, adminSecret, claim, cert)
+
+	err := newCleanupController(&cleanupPG{databases: map[string]bool{"analytics": true}}).cleanupAction(
+		context.Background(),
+		claimTestRequest(t, cli, claim),
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	got := &unstructured.Unstructured{}
+	got.SetGroupVersionKind(cert.GroupVersionKind())
+	err = cli.Get(context.Background(), client.ObjectKeyFromObject(cert), got)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+		"Certificate in the Internal namespace must be deleted after clientAuth is removed, got: %v", err)
 }
 
 func TestCleanupAction_SkipsCredentialsSecretOwnedByOtherClaim(t *testing.T) {

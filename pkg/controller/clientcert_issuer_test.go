@@ -343,8 +343,9 @@ func TestDesiredClientCertificate(t *testing.T) {
 	g.Expect(cert.GetOwnerReferences()).To(BeEmpty())
 	g.Expect(cert.GetLabels()).To(HaveKeyWithValue("app.opendatahub.io/db-operator", "true"))
 	g.Expect(cert.GetLabels()).To(HaveKeyWithValue("db.infrastructure.opendatahub.io/claim-namespace", "app"))
-	g.Expect(cert.GetLabels()).To(HaveKeyWithValue("db.infrastructure.opendatahub.io/claim-name", "analytics"))
 	g.Expect(cert.GetLabels()).To(HaveKeyWithValue("db.infrastructure.opendatahub.io/claim-uid", string(uid)))
+	g.Expect(cert.GetLabels()).NotTo(HaveKey("db.infrastructure.opendatahub.io/claim-name"))
+	g.Expect(cert.GetAnnotations()).To(HaveKeyWithValue("db.infrastructure.opendatahub.io/claim-name", "analytics"))
 
 	secretName, _, err := unstructured.NestedString(cert.Object, "spec", "secretName")
 	g.Expect(err).NotTo(HaveOccurred())
@@ -379,6 +380,9 @@ func TestDesiredClientCertificate(t *testing.T) {
 	secretLabels, _, err := unstructured.NestedStringMap(cert.Object, "spec", "secretTemplate", "labels")
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(secretLabels).To(Equal(cert.GetLabels()))
+	secretAnnotations, _, err := unstructured.NestedStringMap(cert.Object, "spec", "secretTemplate", "annotations")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(secretAnnotations).To(Equal(cert.GetAnnotations()))
 }
 
 func TestValidateClientCertificatePair_EmptyIsNotReady(t *testing.T) {
