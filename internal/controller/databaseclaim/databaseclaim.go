@@ -59,10 +59,8 @@ func NewController(cfg *moduleconfig.Config, opts ...Option) *Controller {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // ClientCertificate Certificates are created in the issuance namespace, not
 // the claim namespace, so they cannot use ownerRef; cleanup deletes them.
+// External clientAuth uses a namespaced Issuer in the operator namespace.
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;patch;delete
-// External clientAuth may reference a ClusterIssuer; GetClientCertificateIssuer
-// needs a cluster-scoped read. Write stays with the administrator.
-// +kubebuilder:rbac:groups=cert-manager.io,resources=clusterissuers,verbs=get;list;watch
 
 func NewReconciler(ctx context.Context, mgr ctrl.Manager, cfg *moduleconfig.Config, opts ...Option) error {
 	m := NewController(cfg, opts...)

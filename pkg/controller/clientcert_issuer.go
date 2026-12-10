@@ -37,8 +37,6 @@ import (
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
 )
 
-const clusterIssuerKind = "ClusterIssuer"
-
 // ClientCertificateIssuer is the cert-manager Issuer a ClientCertificate
 // DatabaseClaim should request from, and the namespace where that Certificate
 // is created.
@@ -130,9 +128,17 @@ func resolveExternalClientCertificateIssuer(
 		}
 	}
 
+	ref := normalizeIssuerRef(external.ClientAuth.IssuerRef)
+	if ref.Kind != gvk.CertManagerIssuer.Kind {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "spec.external.clientAuth.issuerRef.kind must be Issuer",
+		}
+	}
+
 	return ClientCertificateIssuer{
 		Namespace: operatorNamespace,
-		IssuerRef: normalizeIssuerRef(external.ClientAuth.IssuerRef),
+		IssuerRef: ref,
 	}, nil
 }
 
@@ -155,18 +161,20 @@ func issuerGVK(ref infraApi.CertManagerIssuerRef) schema.GroupVersionKind {
 }
 
 // RequireClientCertificateServerTrust reports whether cfg can back
-// sslmode=verify-full (server ca.crt present). Opted-in providers that are
-// still provisioning TLS return ClientCertificateTLSNotReady so the claim waits.
+// sslmode=verify-full. Missing ca.crt is ClientCertificateTLSNotReady so the
+// claim waits while TLS is still provisioning. A nonempty bundle that is not
+// parseable is ClientCertificateServerTrustInvalid.
 func RequireClientCertificateServerTrust(providerName string, cfg postgres.Config) error {
-	verifyFull := cfg
-	verifyFull.SSLMode = postgres.SSLModeVerifyFull
-	if verifyFull.TLSReady() {
-		return nil
+	if cfg.SSLRootCert == "" {
+		return claimerrors.ClientCertificateTLSNotReady{Provider: providerName}
 	}
-	return claimerrors.ClientCertificateTLSNotReady{Provider: providerName}
+	if !x509.NewCertPool().AppendCertsFromPEM([]byte(cfg.SSLRootCert)) {
+		return claimerrors.ClientCertificateServerTrustInvalid{Provider: providerName}
+	}
+	return nil
 }
 
-// GetClientCertificateIssuer loads the resolved Issuer or ClusterIssuer.
+// GetClientCertificateIssuer loads the resolved namespaced Issuer.
 // NotFound becomes IssuerNotFound so the claim can wait and requeue.
 func GetClientCertificateIssuer(
 	ctx context.Context,
@@ -176,10 +184,7 @@ func GetClientCertificateIssuer(
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(issuerGVK(resolved.IssuerRef))
 
-	key := client.ObjectKey{Name: resolved.IssuerRef.Name}
-	if resolved.IssuerRef.Kind != clusterIssuerKind {
-		key.Namespace = resolved.Namespace
-	}
+	key := client.ObjectKey{Name: resolved.IssuerRef.Name, Namespace: resolved.Namespace}
 
 	err := reader.Get(ctx, key, obj)
 	if apierrors.IsNotFound(err) {

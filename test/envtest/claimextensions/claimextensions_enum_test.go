@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package claimextensions verifies claim CRD validation at the apiserver:
-// extension enums, and DatabaseClaim auth.method immutability.
+// Package claimextensions verifies CRD validation at the apiserver:
+// extension enums, DatabaseClaim auth.method immutability, and External
+// clientAuth issuer scope.
 package claimextensions
 
 import (
@@ -212,4 +213,39 @@ func TestDatabaseClaimAuthMethod_EffectiveValueIsImmutable(t *testing.T) {
 	_, found, err := unstructured.NestedFieldNoCopy(got.Object, "spec", "auth")
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(found).To(BeFalse(), "SchemaClaim must not retain auth")
+}
+
+func TestExternalClientAuth_RejectsClusterIssuer(t *testing.T) {
+	g := NewWithT(t)
+	ctx, cli := startClaimCRDEnv(t)
+
+	cluster := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-pg-cluster"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Name: "admin", Namespace: "ns"},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{Name: "pg-client-ca", Kind: "ClusterIssuer"},
+				},
+			},
+		},
+	}
+	err := cli.Create(ctx, cluster)
+	g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "ClusterIssuer clientAuth must be rejected, got: %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("Issuer"))
+
+	namespaced := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-pg-issuer"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Name: "admin", Namespace: "ns"},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{Name: "pg-client-ca"},
+				},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, namespaced)).To(Succeed())
 }

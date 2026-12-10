@@ -18,7 +18,15 @@ package controller_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -103,32 +111,6 @@ func TestResolveClientCertificateIssuer_External(t *testing.T) {
 	g.Expect(got.IssuerRef.Group).To(Equal("cert-manager.io"))
 }
 
-func TestResolveClientCertificateIssuer_ExternalPreservesKindAndGroup(t *testing.T) {
-	g := NewWithT(t)
-
-	provider := &infraApi.DatabaseProvider{
-		ObjectMeta: metav1.ObjectMeta{Name: "shared-pg"},
-		Spec: infraApi.DatabaseProviderSpec{
-			Type: infraApi.ProviderTypeExternal,
-			External: &infraApi.ExternalProviderSpec{
-				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
-					IssuerRef: infraApi.CertManagerIssuerRef{
-						Name:  "cluster-client-ca",
-						Kind:  "ClusterIssuer",
-						Group: "cert-manager.io",
-					},
-				},
-			},
-		},
-	}
-
-	got, err := controller.ResolveClientCertificateIssuer(provider, testOperatorNamespace)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(got.IssuerRef.Kind).To(Equal("ClusterIssuer"))
-	g.Expect(got.IssuerRef.Name).To(Equal("cluster-client-ca"))
-	g.Expect(got.Namespace).To(Equal(testOperatorNamespace))
-}
-
 func TestResolveClientCertificateIssuer_Unsupported(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -205,6 +187,24 @@ func TestResolveClientCertificateIssuer_Unsupported(t *testing.T) {
 			detail: "spec.external is required",
 		},
 		{
+			name: "external ClusterIssuer",
+			provider: &infraApi.DatabaseProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "shared-pg"},
+				Spec: infraApi.DatabaseProviderSpec{
+					Type: infraApi.ProviderTypeExternal,
+					External: &infraApi.ExternalProviderSpec{
+						ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+							IssuerRef: infraApi.CertManagerIssuerRef{
+								Name: "cluster-client-ca",
+								Kind: "ClusterIssuer",
+							},
+						},
+					},
+				},
+			},
+			detail: "spec.external.clientAuth.issuerRef.kind must be Issuer",
+		},
+		{
 			name: "unknown provider type",
 			provider: &infraApi.DatabaseProvider{
 				ObjectMeta: metav1.ObjectMeta{Name: "odd"},
@@ -234,7 +234,7 @@ func TestRequireClientCertificateServerTrust(t *testing.T) {
 	t.Run("ready with server CA", func(t *testing.T) {
 		g := NewWithT(t)
 		g.Expect(controller.RequireClientCertificateServerTrust("rhai-db", postgres.Config{
-			SSLRootCert: "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----",
+			SSLRootCert: parseableCAPEM(t),
 		})).To(Succeed())
 	})
 	t.Run("not ready without server CA", func(t *testing.T) {
@@ -243,6 +243,15 @@ func TestRequireClientCertificateServerTrust(t *testing.T) {
 			SSLMode: postgres.SSLModeRequire,
 		})
 		g.Expect(err).To(MatchError(claimerrors.ClientCertificateTLSNotReady{Provider: "rhai-db"}))
+	})
+	t.Run("invalid server CA", func(t *testing.T) {
+		g := NewWithT(t)
+		invalidCA := "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
+		err := controller.RequireClientCertificateServerTrust("rhai-db", postgres.Config{
+			SSLRootCert: invalidCA,
+		})
+		g.Expect(err).To(MatchError(claimerrors.ClientCertificateServerTrustInvalid{Provider: "rhai-db"}))
+		g.Expect(err.Error()).NotTo(ContainSubstring(invalidCA))
 	})
 }
 
@@ -281,42 +290,6 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 		}))
 	})
 
-	t.Run("ClusterIssuer found", func(t *testing.T) {
-		g := NewWithT(t)
-		cli := fake.NewClientBuilder().Build()
-		clusterIssuerGVK := schema.GroupVersionKind{
-			Group: gvk.CertManagerIssuer.Group, Version: gvk.CertManagerIssuer.Version, Kind: "ClusterIssuer",
-		}
-		g.Expect(cli.Create(context.Background(), certManagerObject(
-			clusterIssuerGVK, "cluster-client-ca", "",
-		))).To(Succeed())
-
-		g.Expect(controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
-			Namespace: testOperatorNamespace,
-			IssuerRef: infraApi.CertManagerIssuerRef{
-				Name:  "cluster-client-ca",
-				Kind:  "ClusterIssuer",
-				Group: gvk.CertManagerIssuer.Group,
-			},
-		})).To(Succeed())
-	})
-
-	t.Run("ClusterIssuer not found is cluster-scoped", func(t *testing.T) {
-		g := NewWithT(t)
-		cli := fake.NewClientBuilder().Build()
-		err := controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
-			Namespace: testOperatorNamespace,
-			IssuerRef: infraApi.CertManagerIssuerRef{
-				Name:  "cluster-client-ca",
-				Kind:  "ClusterIssuer",
-				Group: gvk.CertManagerIssuer.Group,
-			},
-		})
-		g.Expect(err).To(MatchError(claimerrors.IssuerNotFound{
-			Name: "cluster-client-ca",
-			Kind: "ClusterIssuer",
-		}))
-	})
 }
 
 func TestDesiredClientCertificate(t *testing.T) {
@@ -411,6 +384,25 @@ func TestDesiredClientCertificate_IncompleteInput(t *testing.T) {
 	g.Expect(controller.DesiredClientCertificate(claim, controller.ClientCertificateIssuer{
 		Namespace: "opendatahub-db",
 	})).To(BeNil())
+}
+
+func parseableCAPEM(t *testing.T) string {
+	t.Helper()
+	g := NewWithT(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
 func certManagerObject(kind schema.GroupVersionKind, name, namespace string) *unstructured.Unstructured {

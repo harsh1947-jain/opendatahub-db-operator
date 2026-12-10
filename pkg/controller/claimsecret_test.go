@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
 	secretvalue "github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
 )
@@ -58,18 +59,18 @@ func TestApplyClaimCredentials_ADRContract(t *testing.T) {
 func TestApplyClientCertificateCredentials_Contract(t *testing.T) {
 	g := NewWithT(t)
 
-	serverCA := []byte("-----BEGIN CERTIFICATE-----\nserver-ca\n-----END CERTIFICATE-----")
+	serverCA := []byte(parseableCAPEM(t))
 	clientCert := []byte("-----BEGIN CERTIFICATE-----\nclient\n-----END CERTIFICATE-----")
 	clientKey := []byte("-----BEGIN PRIVATE KEY-----\nclient-key\n-----END PRIVATE KEY-----")
 	issuanceCA := []byte("-----BEGIN CERTIFICATE-----\nclient-ca\n-----END CERTIFICATE-----")
 
 	secret := &corev1.Secret{}
-	controller.ApplyClientCertificateCredentials(secret, postgres.Config{
+	g.Expect(controller.ApplyClientCertificateCredentials(secret, postgres.Config{
 		Host:        "db.example.svc",
 		Port:        5432,
 		SSLMode:     postgres.SSLModeRequire,
 		SSLRootCert: string(serverCA),
-	}, "claim_role", clientCert, clientKey, "analytics", "claim-uid")
+	}, "claim_role", clientCert, clientKey, "analytics", "claim-uid")).To(Succeed())
 
 	g.Expect(secret.Annotations[controller.CredentialStampAnnotation]).NotTo(BeEmpty(),
 		"the credential stamp must be recorded for later tamper verification")
@@ -91,16 +92,37 @@ func TestApplyClientCertificateCredentials_Contract(t *testing.T) {
 	g.Expect(secret.Data).NotTo(HaveKey("uri"))
 }
 
+func TestApplyClientCertificateCredentials_RejectsUnparseableServerCA(t *testing.T) {
+	g := NewWithT(t)
+
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"keep": "me"}},
+		Data:       map[string][]byte{"keep": []byte("me")},
+	}
+	original := secret.DeepCopy()
+	invalidCA := "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
+
+	err := controller.ApplyClientCertificateCredentials(secret, postgres.Config{
+		Host:        "db.example.svc",
+		Port:        5432,
+		SSLRootCert: invalidCA,
+	}, "claim_role", []byte("cert"), []byte("key"), "analytics", "claim-uid")
+
+	g.Expect(err).To(MatchError(claimerrors.ClientCertificateServerTrustInvalid{}))
+	g.Expect(err.Error()).NotTo(ContainSubstring(invalidCA))
+	g.Expect(secret).To(Equal(original))
+}
+
 func TestApplyClientCertificateCredentials_StampMatchesPair(t *testing.T) {
 	g := NewWithT(t)
 
 	clientCert := []byte("client-cert")
 	clientKey := []byte("client-key")
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "1"}}
-	controller.ApplyClientCertificateCredentials(secret, postgres.Config{
+	g.Expect(controller.ApplyClientCertificateCredentials(secret, postgres.Config{
 		Host: "db.example.svc",
 		Port: 5432,
-	}, "claim_role", clientCert, clientKey, "analytics", "claim-uid")
+	}, "claim_role", clientCert, clientKey, "analytics", "claim-uid")).To(Succeed())
 
 	g.Expect(controller.CredentialStampMatches(secret, "claim-uid", "claim_role")).To(BeTrue())
 
@@ -119,10 +141,10 @@ func TestCredentialStampMatches_PasswordAndCertStampsDoNotCollide(t *testing.T) 
 	}, "claim_role", secretvalue.FromString("Abc123xyz"), "analytics", "claim-uid")
 
 	certSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "1"}}
-	controller.ApplyClientCertificateCredentials(certSecret, postgres.Config{
+	g.Expect(controller.ApplyClientCertificateCredentials(certSecret, postgres.Config{
 		Host: "db.example.svc",
 		Port: 5432,
-	}, "claim_role", []byte("client-cert"), []byte("client-key"), "analytics", "claim-uid")
+	}, "claim_role", []byte("client-cert"), []byte("client-key"), "analytics", "claim-uid")).To(Succeed())
 
 	g.Expect(passwordSecret.Annotations[controller.CredentialStampAnnotation]).
 		NotTo(Equal(certSecret.Annotations[controller.CredentialStampAnnotation]))

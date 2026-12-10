@@ -91,15 +91,16 @@ spec:
                   clientAuth:
                     description: |-
                       ClientAuth opts this provider into ClientCertificate DatabaseClaims.
-                      When set, IssuerRef must name an Issuer the PostgreSQL endpoint trusts
-                      for client login. Presence of this block is the opt-in; omit it to keep
-                      password-only claims.
+                      When set, IssuerRef must name a namespaced Issuer in the operator
+                      namespace that the PostgreSQL endpoint trusts for client login.
+                      Presence of this block is the opt-in; omit it to keep password-only claims.
                     properties:
                       issuerRef:
                         description: |-
-                          IssuerRef names the cert-manager Issuer that issues claim client
-                          certificates this PostgreSQL endpoint trusts. Certificates are created
-                          in the operator's protected issuance namespace.
+                          IssuerRef names the cert-manager Issuer in the operator namespace that
+                          issues claim client certificates. Kind defaults to Issuer; ClusterIssuer
+                          is not allowed. PostgreSQL must trust a client CA whose signing key is
+                          exclusive to this Issuer.
                         properties:
                           group:
                             description: Group defaults to cert-manager.io when omitted.
@@ -120,6 +121,9 @@ spec:
                     required:
                     - issuerRef
                     type: object
+                    x-kubernetes-validations:
+                    - message: external clientAuth issuerRef.kind must be Issuer
+                      rule: '!has(self.issuerRef.kind) || self.issuerRef.kind == ''Issuer'''
                   connectionSecretRef:
                     description: |-
                       ConnectionSecretRef points at a Secret holding admin-level connection

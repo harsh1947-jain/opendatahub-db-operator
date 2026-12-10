@@ -519,8 +519,9 @@ func TestCleanupAction_DeletesClientCertificate(t *testing.T) {
 		Namespace: "database-system",
 		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
 	})
+	issuance := ownerlessIssuanceSecret(claim, "database-system")
 	credSecret := ownedCredentialsSecret(t, claim)
-	cli := fakeCleanupClient(t, provider, adminSecret, claim, credSecret, cert)
+	cli := fakeCleanupClient(t, provider, adminSecret, claim, credSecret, cert, issuance)
 
 	err := newCleanupController(&cleanupPG{databases: map[string]bool{"analytics": true}}).cleanupAction(
 		context.Background(),
@@ -533,8 +534,31 @@ func TestCleanupAction_DeletesClientCertificate(t *testing.T) {
 	err = cli.Get(context.Background(), client.ObjectKeyFromObject(cert), got)
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "issuance Certificate must be deleted, got: %v", err)
 	secret := &corev1.Secret{}
+	err = cli.Get(context.Background(), client.ObjectKeyFromObject(issuance), secret)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "ownerless issuance Secret must be deleted, got: %v", err)
 	err = cli.Get(context.Background(), client.ObjectKeyFromObject(credSecret), secret)
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "credentials Secret must still be deleted, got: %v", err)
+}
+
+func TestCleanupAction_DeletesOwnerlessIssuanceSecretWhenCertificateGone(t *testing.T) {
+	g := NewWithT(t)
+	claim, provider, adminSecret := cleanupFixtures()
+	claim.Spec.Auth = &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate}
+	provider.Spec.Internal.TLS = &infraApi.InternalProviderTLSSpec{}
+	provider.Spec.Internal.ClientAuth = &infraApi.InternalProviderClientAuthSpec{}
+	issuance := ownerlessIssuanceSecret(claim, "database-system")
+	cli := fakeCleanupClient(t, provider, adminSecret, claim, issuance)
+
+	err := newCleanupController(&cleanupPG{databases: map[string]bool{"analytics": true}}).cleanupAction(
+		context.Background(),
+		claimTestRequest(t, cli, claim),
+	)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	secret := &corev1.Secret{}
+	err = cli.Get(context.Background(), client.ObjectKeyFromObject(issuance), secret)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+		"issuance Secret with no ownerRef must be deleted after the Certificate is already gone, got: %v", err)
 }
 
 func TestCleanupAction_DeletesClientCertificateAfterClientAuthRemoved(t *testing.T) {
@@ -746,6 +770,19 @@ func cleanupFixtures() (*infraApi.DatabaseClaim, *infraApi.DatabaseProvider, *co
 		},
 	}
 	return claim, provider, secret
+}
+
+func ownerlessIssuanceSecret(claim *infraApi.DatabaseClaim, namespace string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dbcontroller.ClientCertificateName(claim.UID),
+			Namespace: namespace,
+		},
+		Data: map[string][]byte{
+			postgres.SecretKeyTLSCert: []byte("cert"),
+			postgres.SecretKeyTLSKey:  []byte("key"),
+		},
+	}
 }
 
 func ownedCredentialsSecret(t *testing.T, claim *infraApi.DatabaseClaim) *corev1.Secret {

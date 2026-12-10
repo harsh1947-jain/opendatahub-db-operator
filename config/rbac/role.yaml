@@ -99,14 +99,6 @@ rules:
 - apiGroups:
   - cert-manager.io
   resources:
-  - clusterissuers
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - cert-manager.io
-  resources:
   - issuers
   verbs:
   - create

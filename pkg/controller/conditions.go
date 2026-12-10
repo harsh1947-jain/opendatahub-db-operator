@@ -31,10 +31,11 @@ const (
 	ReasonUserProvisioned          = "UserProvisioned"
 	ReasonSchemaProvisioned        = "SchemaProvisioned"
 
-	ReasonClientCertificateNotSupported = "ClientCertificateNotSupported"
-	ReasonClientCertificateTLSNotReady  = "ClientCertificateTLSNotReady"
-	ReasonIssuerNotFound                = "IssuerNotFound"
-	ReasonCertManagerUnavailable        = "CertManagerUnavailable"
-	ReasonCertificateNotReady           = "CertificateNotReady"
-	ReasonCertificateInvalid            = "CertificateInvalid"
+	ReasonClientCertificateNotSupported       = "ClientCertificateNotSupported"
+	ReasonClientCertificateTLSNotReady        = "ClientCertificateTLSNotReady"
+	ReasonClientCertificateServerTrustInvalid = "ClientCertificateServerTrustInvalid"
+	ReasonIssuerNotFound                      = "IssuerNotFound"
+	ReasonCertManagerUnavailable              = "CertManagerUnavailable"
+	ReasonCertificateNotReady                 = "CertificateNotReady"
+	ReasonCertificateInvalid                  = "CertificateInvalid"
 )

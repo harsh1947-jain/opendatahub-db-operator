@@ -267,8 +267,7 @@ func (p DatabaseProvisioner) publishClientCertificateCredentials(
 		certPEM = secret.Data[postgres.SecretKeyTLSCert]
 		keyPEM = secret.Data[postgres.SecretKeyTLSKey]
 	}
-	dbcontroller.ApplyClientCertificateCredentials(secret, p.ProviderConfig, role, certPEM, keyPEM, database, p.Claim.UID)
-	return nil
+	return dbcontroller.ApplyClientCertificateCredentials(secret, p.ProviderConfig, role, certPEM, keyPEM, database, p.Claim.UID)
 }
 
 func (p DatabaseProvisioner) issuanceTLSPair(

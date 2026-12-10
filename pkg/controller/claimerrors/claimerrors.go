@@ -155,8 +155,22 @@ func (e ClientCertificateTLSNotReady) Error() string {
 	return fmt.Sprintf("DatabaseProvider %q server TLS is not ready for ClientCertificate authentication", e.Provider)
 }
 
-// IssuerNotFound is returned when the cert-manager Issuer (or ClusterIssuer)
-// resolved from the provider does not exist yet.
+// ClientCertificateServerTrustInvalid is returned when ca.crt is present but
+// does not contain a parseable PEM certificate. Error() never includes the
+// CA bytes.
+type ClientCertificateServerTrustInvalid struct {
+	Provider string
+}
+
+func (e ClientCertificateServerTrustInvalid) Error() string {
+	if e.Provider == "" {
+		return "provider server CA is not a parseable PEM certificate"
+	}
+	return fmt.Sprintf("DatabaseProvider %q server CA is not a parseable PEM certificate", e.Provider)
+}
+
+// IssuerNotFound is returned when the cert-manager Issuer resolved from the
+// provider does not exist yet.
 type IssuerNotFound struct {
 	Name      string
 	Namespace string

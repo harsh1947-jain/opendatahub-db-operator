@@ -18,6 +18,7 @@ package controller
 
 import (
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"strconv"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	fwapi "github.com/opendatahub-io/odh-platform-utilities/framework/api"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	secretvalue "github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
@@ -144,7 +146,8 @@ func ApplyClaimCredentials(
 // Secret for a ClientCertificate DatabaseClaim: discrete connection keys,
 // verify-full, server-trust ca.crt, and the client certificate pair. It never
 // writes password. ca.crt is cfg.SSLRootCert (the CA that verifies the
-// server), not the issuance Secret's CA.
+// server), not the issuance Secret's CA. A nonempty SSLRootCert that is not
+// parseable is rejected and the Secret is left unchanged.
 func ApplyClientCertificateCredentials(
 	secret *corev1.Secret,
 	cfg postgres.Config,
@@ -152,7 +155,10 @@ func ApplyClientCertificateCredentials(
 	cert, key []byte,
 	database string,
 	claimUID types.UID,
-) {
+) error {
+	if cfg.SSLRootCert != "" && !x509.NewCertPool().AppendCertsFromPEM([]byte(cfg.SSLRootCert)) {
+		return claimerrors.ClientCertificateServerTrustInvalid{}
+	}
 	if secret.Annotations == nil {
 		secret.Annotations = map[string]string{}
 	}
@@ -173,6 +179,7 @@ func ApplyClientCertificateCredentials(
 	if cfg.SSLRootCert != "" {
 		secret.Data[postgres.SecretKeyCA] = []byte(cfg.SSLRootCert)
 	}
+	return nil
 }
 
 func ApplySchemaClaimCredentials(

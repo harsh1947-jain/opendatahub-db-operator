@@ -403,6 +403,9 @@ func clientCertificateOutcome(err error) (reason string, apply, terminal bool) {
 	if _, ok := errors.AsType[claimerrors.ClientCertificateTLSNotReady](err); ok {
 		return dbcontroller.ReasonClientCertificateTLSNotReady, true, false
 	}
+	if _, ok := errors.AsType[claimerrors.ClientCertificateServerTrustInvalid](err); ok {
+		return dbcontroller.ReasonClientCertificateServerTrustInvalid, true, false
+	}
 	if _, ok := errors.AsType[claimerrors.IssuerNotFound](err); ok {
 		return dbcontroller.ReasonIssuerNotFound, true, false
 	}
@@ -457,9 +460,21 @@ func deleteClientCertificate(
 	obj.SetNamespace(ns)
 	if err := cli.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
 		if meta.IsNoMatchError(err) {
-			return nil
+			return deleteIssuanceSecret(ctx, cli, ns, obj.GetName())
 		}
 		return fmt.Errorf("deleting client Certificate %s/%s: %w", ns, obj.GetName(), err)
+	}
+	// cert-manager's default --enable-certificate-owner-ref=false leaves the
+	// issuance Secret after the Certificate is deleted.
+	return deleteIssuanceSecret(ctx, cli, ns, obj.GetName())
+}
+
+func deleteIssuanceSecret(ctx context.Context, cli client.Client, namespace, name string) error {
+	secret := &corev1.Secret{}
+	secret.Name = name
+	secret.Namespace = namespace
+	if err := cli.Delete(ctx, secret); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("deleting issuance Secret %s/%s: %w", namespace, name, err)
 	}
 	return nil
 }

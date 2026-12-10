@@ -44,14 +44,14 @@ import (
 	resourcelabels "github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/labels"
 )
 
-const serverCA = "-----BEGIN CERTIFICATE-----\nserver-ca\n-----END CERTIFICATE-----"
-
 func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testing.T) {
 	ctx, cli := startDatabaseClaimEnv(t,
 		certManagerCRD("issuers", "Issuer"),
 		certManagerCRD("certificates", "Certificate"),
 	)
 	g := NewWithT(t)
+
+	serverCA, _ := clientCertForRole(t, "test-ca")
 
 	const (
 		providerNS = "database-system"
@@ -75,7 +75,7 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 			postgres.SecretKeyUser:     []byte("postgres"),
 			postgres.SecretKeyPassword: []byte("admin-password"),
 			postgres.SecretKeyDatabase: []byte("postgres"),
-			postgres.SecretKeyCA:       []byte(serverCA),
+			postgres.SecretKeyCA:       serverCA,
 		},
 	})).To(Succeed())
 
@@ -167,7 +167,7 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 		g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
 		g.Expect(string(secret.Data[postgres.SecretKeyUser])).To(Equal(role))
 		g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
-		g.Expect(string(secret.Data[postgres.SecretKeyCA])).To(Equal(serverCA))
+		g.Expect(secret.Data[postgres.SecretKeyCA]).To(Equal(serverCA))
 		g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
 		g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
 	}).Should(Succeed(), "issuance Secret watch should publish the client certificate")

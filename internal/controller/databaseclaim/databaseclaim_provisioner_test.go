@@ -37,7 +37,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -595,7 +594,7 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 	claim := clientCertClaim()
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
 	certPEM, keyPEM := tlsPairForRole(t, role)
-	issuer := certManagerUnstructured(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
+	issuer := clientCAIssuer()
 	issuance := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      dbcontroller.ClientCertificateName(claim.UID),
@@ -607,7 +606,7 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 		},
 	}
 	pg := &trackingClient{
-		cfg:       tlsReadyConfig(),
+		cfg:       tlsReadyConfig(t),
 		databases: map[string]bool{"analytics": true},
 	}
 
@@ -616,7 +615,7 @@ func TestEnsure_ClientCertificatePublishesPair(t *testing.T) {
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
-		ProviderConfig:    tlsReadyConfig(),
+		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
 		OperatorNamespace: "odh-db-operator-system",
 	}.Ensure(context.Background())
@@ -635,17 +634,16 @@ func TestEnsure_ClientCertificateWaitsForIssuanceSecret(t *testing.T) {
 	claim := clientCertClaim()
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
 	pg := &trackingClient{
-		cfg:       tlsReadyConfig(),
+		cfg:       tlsReadyConfig(t),
 		databases: map[string]bool{"analytics": true},
 	}
 
 	_, err := databaseclaim.DatabaseProvisioner{
-		Client: fakeClient(t, certManagerUnstructured(
-			gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")),
+		Client:            fakeClient(t, clientCAIssuer()),
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
-		ProviderConfig:    tlsReadyConfig(),
+		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
 		OperatorNamespace: "odh-db-operator-system",
 	}.Ensure(context.Background())
@@ -660,25 +658,22 @@ func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
 	certPEM, keyPEM := tlsPairForRole(t, role)
 	existing := credentialsSecretOwnedBy(t, claim.Name, claim.Namespace, claim)
-	oldCfg := tlsReadyConfig()
+	oldCfg := tlsReadyConfig(t)
 	oldCfg.Host = "old-host.example"
-	oldCfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nold-ca\n-----END CERTIFICATE-----"
-	dbcontroller.ApplyClientCertificateCredentials(
-		existing, oldCfg, role, certPEM, keyPEM, "analytics", claim.UID)
+	g.Expect(dbcontroller.ApplyClientCertificateCredentials(
+		existing, oldCfg, role, certPEM, keyPEM, "analytics", claim.UID)).To(Succeed())
 	existing.Data[postgres.SecretKeyPassword] = []byte("stale-password")
 	existing.Data[postgres.SecretKeySSLMode] = []byte(postgres.SSLModeDisable)
 	pg := &trackingClient{
-		cfg:       tlsReadyConfig(),
+		cfg:       tlsReadyConfig(t),
 		databases: map[string]bool{"analytics": true},
 		roles:     map[string]bool{role: true},
 	}
-	newCfg := tlsReadyConfig()
+	newCfg := tlsReadyConfig(t)
 	newCfg.Host = "new-host.example"
-	newCfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nnew-ca\n-----END CERTIFICATE-----"
 
 	secret, err := databaseclaim.DatabaseProvisioner{
-		Client: fakeClient(t, existing, certManagerUnstructured(
-			gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")),
+		Client:            fakeClient(t, existing, clientCAIssuer()),
 		Claim:             claim,
 		Provider:          internalClientAuthProvider(),
 		Postgres:          pg,
@@ -701,7 +696,7 @@ func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
 	g := NewWithT(t)
 	claim := clientCertClaim()
 	pg := &trackingClient{
-		cfg:       tlsReadyConfig(),
+		cfg:       tlsReadyConfig(t),
 		databases: map[string]bool{"analytics": true},
 	}
 
@@ -716,7 +711,7 @@ func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
 			},
 		},
 		Postgres:          pg,
-		ProviderConfig:    tlsReadyConfig(),
+		ProviderConfig:    tlsReadyConfig(t),
 		ClientFactory:     testDBClientFactory(pg),
 		OperatorNamespace: "odh-db-operator-system",
 	}.Ensure(context.Background())
@@ -725,6 +720,31 @@ func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
 		Provider: "rhai-db",
 		Detail:   "spec.internal.clientAuth is not set",
 	}))
+	g.Expect(pg.createdRoles).To(BeEmpty())
+}
+
+func TestEnsure_ClientCertificateRejectsUnparseableServerCA(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	pg := &trackingClient{
+		cfg:       providerConfig(),
+		databases: map[string]bool{"analytics": true},
+	}
+	cfg := providerConfig()
+	cfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client:            fakeClient(t, clientCAIssuer()),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    cfg,
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).To(MatchError(claimerrors.ClientCertificateServerTrustInvalid{Provider: "rhai-db"}))
+	g.Expect(err.Error()).NotTo(ContainSubstring(cfg.SSLRootCert))
 	g.Expect(pg.createdRoles).To(BeEmpty())
 }
 
@@ -790,17 +810,19 @@ func internalClientAuthProvider() *infraApi.DatabaseProvider {
 	}
 }
 
-func tlsReadyConfig() postgres.Config {
+func tlsReadyConfig(t *testing.T) postgres.Config {
+	t.Helper()
 	cfg := providerConfig()
-	cfg.SSLRootCert = "-----BEGIN CERTIFICATE-----\nca\n-----END CERTIFICATE-----"
+	cert, _ := tlsPairForRole(t, "test-ca")
+	cfg.SSLRootCert = string(cert)
 	return cfg
 }
 
-func certManagerUnstructured(kind schema.GroupVersionKind, name, namespace string) *unstructured.Unstructured {
+func clientCAIssuer() *unstructured.Unstructured {
 	obj := &unstructured.Unstructured{Object: map[string]any{}}
-	obj.SetGroupVersionKind(kind)
-	obj.SetName(name)
-	obj.SetNamespace(namespace)
+	obj.SetGroupVersionKind(gvk.CertManagerIssuer)
+	obj.SetName(dbcontroller.InternalClientCAIssuerName("rhai-db"))
+	obj.SetNamespace("opendatahub-db")
 	return obj
 }
 

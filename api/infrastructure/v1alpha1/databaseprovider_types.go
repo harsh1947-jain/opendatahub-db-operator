@@ -59,10 +59,16 @@ const (
 // DatabaseClaims that request ClientCertificate authentication. The
 // administrator configures PostgreSQL client trust and login rules on the
 // endpoint; the operator uses IssuerRef when requesting claim certificates.
+//
+// IssuerRef must be a namespaced cert-manager Issuer in the operator
+// namespace. ClusterIssuer is rejected: a shared CA would let another
+// namespace request a cert for a claim login PostgreSQL already trusts.
+// +kubebuilder:validation:XValidation:rule="!has(self.issuerRef.kind) || self.issuerRef.kind == 'Issuer'",message="external clientAuth issuerRef.kind must be Issuer"
 type ExternalProviderClientAuthSpec struct {
-	// IssuerRef names the cert-manager Issuer that issues claim client
-	// certificates this PostgreSQL endpoint trusts. Certificates are created
-	// in the operator's protected issuance namespace.
+	// IssuerRef names the cert-manager Issuer in the operator namespace that
+	// issues claim client certificates. Kind defaults to Issuer; ClusterIssuer
+	// is not allowed. PostgreSQL must trust a client CA whose signing key is
+	// exclusive to this Issuer.
 	// +kubebuilder:validation:Required
 	IssuerRef CertManagerIssuerRef `json:"issuerRef"`
 }
@@ -85,9 +91,9 @@ type ExternalProviderSpec struct {
 	Capabilities []ExternalCapability `json:"capabilities,omitempty"`
 
 	// ClientAuth opts this provider into ClientCertificate DatabaseClaims.
-	// When set, IssuerRef must name an Issuer the PostgreSQL endpoint trusts
-	// for client login. Presence of this block is the opt-in; omit it to keep
-	// password-only claims.
+	// When set, IssuerRef must name a namespaced Issuer in the operator
+	// namespace that the PostgreSQL endpoint trusts for client login.
+	// Presence of this block is the opt-in; omit it to keep password-only claims.
 	// +optional
 	ClientAuth *ExternalProviderClientAuthSpec `json:"clientAuth,omitempty"`
 }
