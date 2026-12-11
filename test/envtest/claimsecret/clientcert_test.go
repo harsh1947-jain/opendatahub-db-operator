@@ -32,12 +32,14 @@ import (
 	"github.com/opendatahub-io/odh-platform-utilities/framework/controller/conditions"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
+	moduleconfig "github.com/opendatahub-io/opendatahub-db-operator/pkg/config"
 	dbcontroller "github.com/opendatahub-io/opendatahub-db-operator/pkg/controller"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
@@ -45,6 +47,135 @@ import (
 )
 
 func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testing.T) {
+	ctx, cli := startDatabaseClaimEnv(t,
+		certManagerCRD("issuers", "Issuer"),
+		certManagerCRD("certificates", "Certificate"),
+	)
+	g := NewWithT(t)
+
+	serverCA, _ := clientCertForRole(t, "test-ca")
+
+	const (
+		operatorNS = moduleconfig.DefaultOperatorNS
+		adminNS    = "db-admin"
+		claimNS    = "cert-workload"
+		claimName  = "analytics"
+		provider   = "shared-pg"
+		issuerName = "pg-client-ca"
+	)
+
+	for _, name := range []string{operatorNS, adminNS, claimNS} {
+		g.Expect(cli.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}})).To(Succeed())
+	}
+
+	g.Expect(cli.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "external-admin", Namespace: adminNS},
+		Data: map[string][]byte{
+			postgres.SecretKeyHost:     []byte("postgres.db-admin.svc"),
+			postgres.SecretKeyPort:     []byte("5432"),
+			postgres.SecretKeyUser:     []byte("postgres"),
+			postgres.SecretKeyPassword: []byte("admin-password"),
+			postgres.SecretKeyDatabase: []byte("postgres"),
+			postgres.SecretKeyCA:       serverCA,
+		},
+	})).To(Succeed())
+
+	issuer := &unstructured.Unstructured{Object: map[string]any{}}
+	issuer.SetGroupVersionKind(gvk.CertManagerIssuer)
+	issuer.SetName(issuerName)
+	issuer.SetNamespace(operatorNS)
+	g.Expect(cli.Create(ctx, issuer)).To(Succeed())
+
+	dbProvider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: provider},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Name: "external-admin", Namespace: adminNS},
+				Capabilities:        []infraApi.ExternalCapability{infraApi.ExternalCapabilityCreateDatabase},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{Name: issuerName},
+				},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, dbProvider)).To(Succeed())
+	dbProvider.Status.Conditions = []fwapi.Condition{{
+		Type:               "Reachable",
+		Status:             metav1.ConditionTrue,
+		Reason:             "Synthetic",
+		LastTransitionTime: metav1.Now(),
+	}}
+	g.Expect(cli.Status().Update(ctx, dbProvider)).To(Succeed())
+
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: claimNS},
+		Spec: infraApi.DatabaseClaimSpec{
+			Provider: infraApi.ProviderRef{Name: provider},
+			Database: claimName,
+			Auth:     &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+	}
+	g.Expect(cli.Create(ctx, claim)).To(Succeed())
+
+	g.Eventually(func(g Gomega) {
+		current := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), current)).To(Succeed())
+		provisioned := conditions.FindStatusCondition(current, "Provisioned")
+		g.Expect(provisioned).NotTo(BeNil())
+		g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonCertificateNotReady), "%s", provisioned.Message)
+
+		issued := &unstructured.Unstructured{}
+		issued.SetGroupVersionKind(gvk.CertManagerCertificate)
+		g.Expect(cli.Get(ctx, client.ObjectKey{
+			Namespace: operatorNS,
+			Name:      dbcontroller.ClientCertificateName(current.UID),
+		}, issued)).To(Succeed())
+	}).Should(Succeed(), "claim should wait on issuance and still request the Certificate")
+
+	current := &infraApi.DatabaseClaim{}
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), current)).To(Succeed())
+	role := dbcontroller.RoleNameForClientCertificate(current.UID)
+	certPEM, keyPEM := clientCertForRole(t, role)
+	g.Expect(cli.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dbcontroller.ClientCertificateName(current.UID),
+			Namespace: operatorNS,
+			Labels: map[string]string{
+				resourcelabels.ManagedBy:      resourcelabels.ManagedByValue,
+				resourcelabels.ClaimNamespace: claimNS,
+			},
+			Annotations: map[string]string{
+				resourcelabels.ClaimName: claimName,
+			},
+		},
+		Data: map[string][]byte{
+			postgres.SecretKeyTLSCert: certPEM,
+			postgres.SecretKeyTLSKey:  keyPEM,
+		},
+	})).To(Succeed())
+
+	secretKey := client.ObjectKey{Namespace: claimNS, Name: claimName}
+	g.Eventually(func(g Gomega) {
+		got := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+		provisioned := conditions.FindStatusCondition(got, "Provisioned")
+		g.Expect(provisioned).NotTo(BeNil())
+		g.Expect(provisioned.Status).To(Equal(metav1.ConditionTrue), "%s", provisioned.Message)
+
+		secret := &corev1.Secret{}
+		g.Expect(cli.Get(ctx, secretKey, secret)).To(Succeed())
+		g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
+		g.Expect(string(secret.Data[postgres.SecretKeyUser])).To(Equal(role))
+		g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
+		g.Expect(secret.Data[postgres.SecretKeyCA]).To(Equal(serverCA))
+		g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
+		g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
+	}).Should(Succeed(), "issuance Secret watch should publish the client certificate")
+}
+
+func TestClientCertificateClaim_InternalStaysPendingWhenPairPresent(t *testing.T) {
 	ctx, cli := startDatabaseClaimEnv(t,
 		certManagerCRD("issuers", "Issuer"),
 		certManagerCRD("certificates", "Certificate"),
@@ -116,24 +247,12 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 	}
 	g.Expect(cli.Create(ctx, claim)).To(Succeed())
 
-	g.Eventually(func(g Gomega) {
-		current := &infraApi.DatabaseClaim{}
-		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), current)).To(Succeed())
-		provisioned := conditions.FindStatusCondition(current, "Provisioned")
-		g.Expect(provisioned).NotTo(BeNil())
-		g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
-		g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonCertificateNotReady), "%s", provisioned.Message)
-
-		issued := &unstructured.Unstructured{}
-		issued.SetGroupVersionKind(gvk.CertManagerCertificate)
-		g.Expect(cli.Get(ctx, client.ObjectKey{
-			Namespace: providerNS,
-			Name:      dbcontroller.ClientCertificateName(current.UID),
-		}, issued)).To(Succeed())
-	}).Should(Succeed(), "claim should wait on issuance and still request the Certificate")
-
 	current := &infraApi.DatabaseClaim{}
-	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), current)).To(Succeed())
+	g.Eventually(func(g Gomega) {
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), current)).To(Succeed())
+		g.Expect(current.UID).NotTo(BeEmpty())
+	}).Should(Succeed(), "claim UID is required to place the issuance Secret")
+
 	role := dbcontroller.RoleNameForClientCertificate(current.UID)
 	certPEM, keyPEM := clientCertForRole(t, role)
 	g.Expect(cli.Create(ctx, &corev1.Secret{
@@ -154,23 +273,44 @@ func TestClientCertificateClaim_PublishesPairWhenIssuanceSecretAppears(t *testin
 		},
 	})).To(Succeed())
 
-	secretKey := client.ObjectKey{Namespace: claimNS, Name: claimName}
 	g.Eventually(func(g Gomega) {
 		got := &infraApi.DatabaseClaim{}
 		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
 		provisioned := conditions.FindStatusCondition(got, "Provisioned")
 		g.Expect(provisioned).NotTo(BeNil())
-		g.Expect(provisioned.Status).To(Equal(metav1.ConditionTrue), "%s", provisioned.Message)
+		g.Expect(provisioned.Reason).NotTo(Equal(dbcontroller.ReasonProviderBound))
+	}).Should(Succeed(), "claim should leave the provider-bound pause")
 
-		secret := &corev1.Secret{}
-		g.Expect(cli.Get(ctx, secretKey, secret)).To(Succeed())
-		g.Expect(secret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
-		g.Expect(string(secret.Data[postgres.SecretKeyUser])).To(Equal(role))
-		g.Expect(string(secret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
-		g.Expect(secret.Data[postgres.SecretKeyCA]).To(Equal(serverCA))
-		g.Expect(secret.Data[postgres.SecretKeyTLSCert]).To(Equal(certPEM))
-		g.Expect(secret.Data[postgres.SecretKeyTLSKey]).To(Equal(keyPEM))
-	}).Should(Succeed(), "issuance Secret watch should publish the client certificate")
+	got := &infraApi.DatabaseClaim{}
+	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), got)).To(Succeed())
+	provisioned := conditions.FindStatusCondition(got, "Provisioned")
+	g.Expect(provisioned).NotTo(BeNil())
+	g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse), "%s", provisioned.Message)
+	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClientCertificateNotSupported), "%s", provisioned.Message)
+
+	issued := &unstructured.Unstructured{}
+	issued.SetGroupVersionKind(gvk.CertManagerCertificate)
+	err := cli.Get(ctx, client.ObjectKey{
+		Namespace: providerNS,
+		Name:      dbcontroller.ClientCertificateName(got.UID),
+	}, issued)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+		"Internal ClientCertificate must not request a Certificate, got: %v", err)
+
+	secret := &corev1.Secret{}
+	err = cli.Get(ctx, client.ObjectKey{Namespace: claimNS, Name: claimName}, secret)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(),
+		"Internal ClientCertificate must not publish credentials, got: %v", err)
+
+	g.Consistently(func(g Gomega) {
+		still := &infraApi.DatabaseClaim{}
+		g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(claim), still)).To(Succeed())
+		cond := conditions.FindStatusCondition(still, "Provisioned")
+		g.Expect(cond).NotTo(BeNil())
+		g.Expect(cond.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(cond.Reason).To(Equal(dbcontroller.ReasonClientCertificateNotSupported), "%s", cond.Message)
+	}, 2*time.Second, 100*time.Millisecond).Should(Succeed(),
+		"Internal ClientCertificate must stay pending after an Issuer and pair are present")
 }
 
 func certManagerCRD(plural, kind string) *apiextensionsv1.CustomResourceDefinition {

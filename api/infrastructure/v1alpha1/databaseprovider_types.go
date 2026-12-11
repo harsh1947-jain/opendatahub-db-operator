@@ -63,11 +63,15 @@ const (
 // IssuerRef must be a namespaced cert-manager Issuer in the operator
 // namespace. ClusterIssuer is rejected: a shared CA would let another
 // namespace request a cert for a claim login PostgreSQL already trusts.
+// Group must be omitted or cert-manager.io; other groups fall outside
+// the operator's shipped RBAC.
 // +kubebuilder:validation:XValidation:rule="!has(self.issuerRef.kind) || self.issuerRef.kind == 'Issuer'",message="external clientAuth issuerRef.kind must be Issuer"
+// +kubebuilder:validation:XValidation:rule="!has(self.issuerRef.group) || self.issuerRef.group == 'cert-manager.io'",message="external clientAuth issuerRef.group must be cert-manager.io"
 type ExternalProviderClientAuthSpec struct {
 	// IssuerRef names the cert-manager Issuer in the operator namespace that
 	// issues claim client certificates. Kind defaults to Issuer; ClusterIssuer
-	// is not allowed. PostgreSQL must trust a client CA whose signing key is
+	// is not allowed. Group defaults to cert-manager.io; other groups are
+	// rejected. PostgreSQL must trust a client CA whose signing key is
 	// exclusive to this Issuer.
 	// +kubebuilder:validation:Required
 	IssuerRef CertManagerIssuerRef `json:"issuerRef"`
@@ -115,7 +119,8 @@ type CertManagerIssuerRef struct {
 	// +kubebuilder:validation:MaxLength=63
 	Kind string `json:"kind,omitempty"`
 
-	// Group defaults to cert-manager.io when omitted.
+	// Group defaults to cert-manager.io when omitted. External clientAuth
+	// rejects any other value at admission and in the issuer resolver.
 	// +optional
 	// +kubebuilder:validation:MaxLength=63
 	Group string `json:"group,omitempty"`

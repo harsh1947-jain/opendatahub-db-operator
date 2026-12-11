@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infraApi "github.com/opendatahub-io/opendatahub-db-operator/api/infrastructure/v1alpha1"
@@ -108,6 +109,11 @@ func TestResolveClientCertificateIssuer_External(t *testing.T) {
 		"External claim Certificates are created in the operator namespace")
 	g.Expect(got.IssuerRef.Name).To(Equal("pg-client-ca"))
 	g.Expect(got.IssuerRef.Kind).To(Equal("Issuer"))
+	g.Expect(got.IssuerRef.Group).To(Equal("cert-manager.io"))
+
+	provider.Spec.External.ClientAuth.IssuerRef.Group = "cert-manager.io"
+	got, err = controller.ResolveClientCertificateIssuer(provider, testOperatorNamespace)
+	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(got.IssuerRef.Group).To(Equal("cert-manager.io"))
 }
 
@@ -205,6 +211,24 @@ func TestResolveClientCertificateIssuer_Unsupported(t *testing.T) {
 			detail: "spec.external.clientAuth.issuerRef.kind must be Issuer",
 		},
 		{
+			name: "external non-cert-manager group",
+			provider: &infraApi.DatabaseProvider{
+				ObjectMeta: metav1.ObjectMeta{Name: "shared-pg"},
+				Spec: infraApi.DatabaseProviderSpec{
+					Type: infraApi.ProviderTypeExternal,
+					External: &infraApi.ExternalProviderSpec{
+						ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+							IssuerRef: infraApi.CertManagerIssuerRef{
+								Name:  "pg-client-ca",
+								Group: "weird.example.io",
+							},
+						},
+					},
+				},
+			},
+			detail: "spec.external.clientAuth.issuerRef.group must be cert-manager.io",
+		},
+		{
 			name: "unknown provider type",
 			provider: &infraApi.DatabaseProvider{
 				ObjectMeta: metav1.ObjectMeta{Name: "odd"},
@@ -289,7 +313,126 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 			Kind:      "Issuer",
 		}))
 	})
+}
 
+func TestClientCertificateIssuanceBlocker(t *testing.T) {
+	resolved := controller.ClientCertificateIssuer{
+		Namespace: "opendatahub-db",
+		IssuerRef: infraApi.CertManagerIssuerRef{
+			Name:  "rhai-db-client-ca",
+			Kind:  gvk.CertManagerIssuer.Kind,
+			Group: gvk.CertManagerIssuer.Group,
+		},
+	}
+	const certName = "cc-550e8400-e29b-41d4-a716-446655440000"
+	const (
+		issuerBlocker = "Issuer DoesNotExist; inspect Issuer opendatahub-db/rhai-db-client-ca"
+		certBlocker   = "Certificate Failed; inspect Certificate opendatahub-db/" + certName
+	)
+
+	cases := []struct {
+		name    string
+		objects []unstructured.Unstructured
+		want    string
+	}{
+		{
+			name: "pending Certificate Issuing",
+			objects: []unstructured.Unstructured{
+				*withReadyCondition(
+					certManagerObject(gvk.CertManagerIssuer, resolved.IssuerRef.Name, resolved.Namespace),
+					"True", "Ready", ""),
+				*withPendingIssuance(
+					certManagerObject(gvk.CertManagerCertificate, certName, resolved.Namespace)),
+			},
+		},
+		{
+			name: "issued Certificate is not a blocker",
+			objects: []unstructured.Unstructured{
+				*withIssuedCertificate(
+					certManagerObject(gvk.CertManagerCertificate, certName, resolved.Namespace)),
+			},
+		},
+		{
+			name: "Issuer missing CA Secret",
+			objects: []unstructured.Unstructured{
+				*withReadyCondition(
+					certManagerObject(gvk.CertManagerIssuer, resolved.IssuerRef.Name, resolved.Namespace),
+					"False", "DoesNotExist", `secret "rhai-db-client-ca" not found`),
+			},
+			want: issuerBlocker,
+		},
+		{
+			name: "waiting Certificate DoesNotExist does not hide Issuer",
+			objects: []unstructured.Unstructured{
+				*withReadyCondition(
+					certManagerObject(gvk.CertManagerIssuer, resolved.IssuerRef.Name, resolved.Namespace),
+					"False", "DoesNotExist", `secret "rhai-db-client-ca" not found`),
+				*withWaitingForIssuanceSecret(
+					certManagerObject(gvk.CertManagerCertificate, certName, resolved.Namespace)),
+			},
+			want: issuerBlocker,
+		},
+		{
+			name: "waiting Certificate DoesNotExist stays pending",
+			objects: []unstructured.Unstructured{
+				*withReadyCondition(
+					certManagerObject(gvk.CertManagerIssuer, resolved.IssuerRef.Name, resolved.Namespace),
+					"True", "Ready", ""),
+				*withWaitingForIssuanceSecret(
+					certManagerObject(gvk.CertManagerCertificate, certName, resolved.Namespace)),
+			},
+		},
+		{
+			name: "Certificate failed attempt",
+			objects: []unstructured.Unstructured{
+				*withReadyCondition(
+					certManagerObject(gvk.CertManagerIssuer, resolved.IssuerRef.Name, resolved.Namespace),
+					"True", "Ready", ""),
+				*withFailedIssuance(
+					certManagerObject(gvk.CertManagerCertificate, certName, resolved.Namespace),
+					"Failed", "error getting keypair"),
+			},
+			want: certBlocker,
+		},
+		{
+			name: "Certificate failedIssuanceAttempts while retrying",
+			objects: []unstructured.Unstructured{
+				*withRetryingFailedIssuance(
+					certManagerObject(gvk.CertManagerCertificate, certName, resolved.Namespace),
+					"Waiting for CertificateRequest"),
+			},
+			want: certBlocker,
+		},
+		{
+			name: "Certificate failure wins over Issuer blocker",
+			objects: []unstructured.Unstructured{
+				*withReadyCondition(
+					certManagerObject(gvk.CertManagerIssuer, resolved.IssuerRef.Name, resolved.Namespace),
+					"False", "DoesNotExist", `secret "rhai-db-client-ca" not found`),
+				*withFailedIssuance(
+					certManagerObject(gvk.CertManagerCertificate, certName, resolved.Namespace),
+					"Failed", "error getting keypair"),
+			},
+			want: certBlocker,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			objs := make([]client.Object, 0, len(tc.objects))
+			for i := range tc.objects {
+				objs = append(objs, &tc.objects[i])
+			}
+			cli := fake.NewClientBuilder().WithObjects(objs...).Build()
+			got := controller.ClientCertificateIssuanceBlocker(
+				context.Background(), cli, resolved, certName)
+			g.Expect(got).To(Equal(tc.want))
+			g.Expect(got).NotTo(ContainSubstring("not found"))
+			g.Expect(got).NotTo(ContainSubstring("error getting keypair"))
+			g.Expect(got).NotTo(ContainSubstring("Waiting for CertificateRequest"))
+		})
+	}
 }
 
 func TestDesiredClientCertificate(t *testing.T) {
@@ -412,5 +555,97 @@ func certManagerObject(kind schema.GroupVersionKind, name, namespace string) *un
 	if namespace != "" {
 		obj.SetNamespace(namespace)
 	}
+	return obj
+}
+
+func withReadyCondition(obj *unstructured.Unstructured, status, reason, message string) *unstructured.Unstructured {
+	return withConditions(obj, []any{
+		map[string]any{
+			"type":    "Ready",
+			"status":  status,
+			"reason":  reason,
+			"message": message,
+		},
+	})
+}
+
+func withWaitingForIssuanceSecret(obj *unstructured.Unstructured) *unstructured.Unstructured {
+	return withReadyCondition(obj, "False", "DoesNotExist", "Issuing certificate")
+}
+
+func withPendingIssuance(obj *unstructured.Unstructured) *unstructured.Unstructured {
+	return withConditions(obj, []any{
+		map[string]any{
+			"type":    "Ready",
+			"status":  "False",
+			"reason":  "Issuing",
+			"message": "Waiting for CertificateRequest",
+		},
+		map[string]any{
+			"type":    "Issuing",
+			"status":  "True",
+			"reason":  "Issuing",
+			"message": "Waiting for CertificateRequest",
+		},
+	})
+}
+
+func withIssuedCertificate(obj *unstructured.Unstructured) *unstructured.Unstructured {
+	return withConditions(obj, []any{
+		map[string]any{
+			"type":    "Ready",
+			"status":  "True",
+			"reason":  "Ready",
+			"message": "",
+		},
+		map[string]any{
+			"type":    "Issuing",
+			"status":  "False",
+			"reason":  "Issued",
+			"message": "The certificate has been successfully issued",
+		},
+	})
+}
+
+func withFailedIssuance(obj *unstructured.Unstructured, reason, message string) *unstructured.Unstructured {
+	obj = withConditions(obj, []any{
+		map[string]any{
+			"type":    "Ready",
+			"status":  "False",
+			"reason":  "Issuing",
+			"message": "",
+		},
+		map[string]any{
+			"type":    "Issuing",
+			"status":  "False",
+			"reason":  reason,
+			"message": message,
+		},
+	})
+	_ = unstructured.SetNestedField(obj.Object, int64(1), "status", "failedIssuanceAttempts")
+	return obj
+}
+
+func withRetryingFailedIssuance(obj *unstructured.Unstructured, message string) *unstructured.Unstructured {
+	obj = withConditions(obj, []any{
+		map[string]any{
+			"type":    "Ready",
+			"status":  "False",
+			"reason":  "Issuing",
+			"message": message,
+		},
+		map[string]any{
+			"type":    "Issuing",
+			"status":  "True",
+			"reason":  "Issuing",
+			"message": message,
+		},
+	})
+	_ = unstructured.SetNestedField(obj.Object, int64(1), "status", "failedIssuanceAttempts")
+	return obj
+}
+
+func withConditions(obj *unstructured.Unstructured, conds []any) *unstructured.Unstructured {
+	_ = unstructured.SetNestedSlice(obj.Object, conds, "status", "conditions")
 	return obj
 }

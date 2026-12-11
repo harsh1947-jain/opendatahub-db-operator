@@ -249,3 +249,44 @@ func TestExternalClientAuth_RejectsClusterIssuer(t *testing.T) {
 	}
 	g.Expect(cli.Create(ctx, namespaced)).To(Succeed())
 }
+
+func TestExternalClientAuth_RejectsNonCertManagerGroup(t *testing.T) {
+	g := NewWithT(t)
+	ctx, cli := startClaimCRDEnv(t)
+
+	wrongGroup := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-pg-wrong-group"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Name: "admin", Namespace: "ns"},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{
+						Name:  "pg-client-ca",
+						Group: "weird.example.io",
+					},
+				},
+			},
+		},
+	}
+	err := cli.Create(ctx, wrongGroup)
+	g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "non-cert-manager group must be rejected, got: %v", err)
+	g.Expect(err.Error()).To(ContainSubstring("cert-manager.io"))
+
+	explicit := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-pg-cert-manager-group"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Name: "admin", Namespace: "ns"},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{
+						Name:  "pg-client-ca",
+						Group: "cert-manager.io",
+					},
+				},
+			},
+		},
+	}
+	g.Expect(cli.Create(ctx, explicit)).To(Succeed())
+}

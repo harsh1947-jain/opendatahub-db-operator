@@ -146,11 +146,16 @@ spec:
 
 For an External provider, set `spec.external.clientAuth.issuerRef` to a
 namespaced cert-manager `Issuer` in the operator namespace (`kind` omitted or
-`Issuer`; `ClusterIssuer` is rejected). Create that Issuer before claims opt in.
+`Issuer`; `ClusterIssuer` is rejected; `group` omitted or `cert-manager.io`).
+Create that Issuer before claims opt in.
 Trust a dedicated client CA whose signing key is used only by that Issuer, and
 restrict `Certificate` and `CertificateRequest` creation in the operator
 namespace to the operator and cluster administrators. A shared ClusterIssuer CA
 would let another namespace mint a cert for a claim's PostgreSQL login.
+
+Internal providers do not accept ClientCertificate claims yet. Those claims stay
+`Provisioned=False` with reason `ClientCertificateNotSupported` until Internal
+client-CA issuance and PostgreSQL certificate logins are wired.
 
 Apply the claim and check its `Provisioned` condition. The operator writes connection credentials to
 a Secret in the claim's namespace; by default, the Secret has the same name as the claim:

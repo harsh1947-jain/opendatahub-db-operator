@@ -197,11 +197,18 @@ func (e CertManagerUnavailable) Error() string {
 }
 
 // CertificateNotReady is returned when the cert-manager Certificate has not
-// produced a usable tls.crt/tls.key pair yet.
-type CertificateNotReady struct{}
+// produced a usable tls.crt/tls.key pair yet. Detail is empty while issuance
+// is still pending; a cert-manager Ready=False / failed attempt is included
+// so the claim message names the blocker.
+type CertificateNotReady struct {
+	Detail string
+}
 
 func (e CertificateNotReady) Error() string {
-	return "client certificate is not ready"
+	if e.Detail == "" {
+		return "client certificate is not ready"
+	}
+	return "client certificate is not ready: " + e.Detail
 }
 
 // CertificateInvalid is returned when issuance material cannot be published

@@ -652,6 +652,41 @@ func TestEnsure_ClientCertificateWaitsForIssuanceSecret(t *testing.T) {
 	g.Expect(pg.createdRoles).To(Equal([]string{role}))
 }
 
+func TestEnsure_ClientCertificateReportsIssuerBlocker(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	role := dbcontroller.RoleNameForClientCertificate(claim.UID)
+	issuer := clientCAIssuer()
+	g.Expect(unstructured.SetNestedSlice(issuer.Object, []any{
+		map[string]any{
+			"type":    "Ready",
+			"status":  "False",
+			"reason":  "DoesNotExist",
+			"message": `secret "rhai-db-client-ca" not found`,
+		},
+	}, "status", "conditions")).To(Succeed())
+	pg := &trackingClient{
+		cfg:       tlsReadyConfig(t),
+		databases: map[string]bool{"analytics": true},
+	}
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client:            fakeClient(t, issuer),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(t),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{
+		Detail: "Issuer DoesNotExist; inspect Issuer opendatahub-db/rhai-db-client-ca",
+	}))
+	g.Expect(err.Error()).NotTo(ContainSubstring("not found"))
+	g.Expect(pg.createdRoles).To(Equal([]string{role}))
+}
+
 func TestEnsure_ClientCertificateKeepsPreviousPair(t *testing.T) {
 	g := NewWithT(t)
 	claim := clientCertClaim()

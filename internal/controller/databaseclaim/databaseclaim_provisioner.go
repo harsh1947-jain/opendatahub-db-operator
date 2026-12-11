@@ -281,16 +281,22 @@ func (p DatabaseProvisioner) issuanceTLSPair(
 	}
 	if err := p.Client.Get(ctx, key, issuance); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, nil, claimerrors.CertificateNotReady{}
+			return nil, nil, p.certificateNotReady(ctx, issuer)
 		}
 		return nil, nil, fmt.Errorf("getting issuance Secret %s: %w", key, err)
 	}
 	certPEM := issuance.Data[postgres.SecretKeyTLSCert]
 	keyPEM := issuance.Data[postgres.SecretKeyTLSKey]
 	if len(certPEM) == 0 || len(keyPEM) == 0 {
-		return nil, nil, claimerrors.CertificateNotReady{}
+		return nil, nil, p.certificateNotReady(ctx, issuer)
 	}
 	return certPEM, keyPEM, nil
+}
+
+func (p DatabaseProvisioner) certificateNotReady(ctx context.Context, issuer dbcontroller.ClientCertificateIssuer) error {
+	return claimerrors.CertificateNotReady{
+		Detail: dbcontroller.ClientCertificateIssuanceBlocker(ctx, p.Client, issuer, dbcontroller.ClientCertificateName(p.Claim.UID)),
+	}
 }
 
 func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string) bool {

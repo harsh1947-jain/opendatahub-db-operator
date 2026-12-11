@@ -15,11 +15,13 @@ limitations under the License.
 */
 
 // Package claimsecret verifies DatabaseClaim credential publication in
-// envtest: Owns(Secret) drift healing, and ClientCertificate publication
-// once an issuance Secret appears. The DatabaseClaim reconciler is
-// registered with a fake PostgreSQL client so provisioning completes without
-// a database; the provider controller is intentionally absent so its
-// reachability loop cannot overwrite the synthetic Reachable status.
+// envtest: Owns(Secret) drift healing, External ClientCertificate
+// publication once an issuance Secret appears, and Internal
+// ClientCertificate claims staying unprovisioned. The DatabaseClaim
+// reconciler is registered with a fake PostgreSQL client so provisioning
+// completes without a database; the provider controller is intentionally
+// absent so its reachability loop cannot overwrite the synthetic Reachable
+// status.
 package claimsecret
 
 import (

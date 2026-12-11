@@ -51,6 +51,7 @@ import (
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/controller/claimerrors"
 	dbmetrics "github.com/opendatahub-io/opendatahub-db-operator/pkg/metrics"
 	"github.com/opendatahub-io/opendatahub-db-operator/pkg/postgres"
+	"github.com/opendatahub-io/opendatahub-db-operator/pkg/resources/gvk"
 	secretvalue "github.com/opendatahub-io/opendatahub-db-operator/pkg/secret"
 )
 
@@ -336,7 +337,7 @@ func TestSchemaClaimAPIUnavailable(t *testing.T) {
 	))).To(BeFalse(), "Forbidden is a real misconfiguration and should retry")
 }
 
-func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
+func TestProvisionAction_InternalClientCertificateNotSupported(t *testing.T) {
 	g := NewWithT(t)
 
 	provider := &infraApi.DatabaseProvider{
@@ -358,6 +359,10 @@ func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
 			},
 		},
 	}
+	issuer := &unstructured.Unstructured{Object: map[string]any{}}
+	issuer.SetGroupVersionKind(gvk.CertManagerIssuer)
+	issuer.SetName(dbcontroller.InternalClientCAIssuerName(provider.Name))
+	issuer.SetNamespace("database-system")
 	claim := &infraApi.DatabaseClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"},
 		Spec: infraApi.DatabaseClaimSpec{
@@ -366,6 +371,64 @@ func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
 			Auth:     &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
 		},
 		Status: infraApi.DatabaseClaimStatus{Provider: "rhai-db"},
+	}
+	issuance := ownerlessIssuanceSecret(claim, "database-system")
+
+	cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(provider, issuer, issuance, claim).Build()
+	factoryCalls := 0
+	rr := claimTestRequest(t, cli, claim)
+	m := &Controller{Options: Options{
+		cfg: &moduleconfig.Config{OperatorNamespace: "odh-db-operator-system"},
+		PostgresClientFactory: func(_ context.Context, _ postgres.Config) (postgres.Client, error) {
+			factoryCalls++
+			return nil, fmt.Errorf("must not open PostgreSQL for Internal ClientCertificate")
+		},
+	}}
+
+	err := m.provisionAction(context.Background(), rr)
+	g.Expect(err).To(HaveOccurred())
+	var stop odherrors.StopError
+	g.Expect(errors.As(err, &stop)).To(BeTrue())
+	g.Expect(stop.RequeueAfter()).To(BeZero())
+	g.Expect(factoryCalls).To(Equal(0))
+	g.Expect(rr.Resources).To(BeEmpty())
+	provisioned := conditions.FindStatusCondition(claim, ConditionProvisioned)
+	g.Expect(provisioned).NotTo(BeNil())
+	g.Expect(provisioned.Status).To(Equal(metav1.ConditionFalse))
+	g.Expect(provisioned.Reason).To(Equal(dbcontroller.ReasonClientCertificateNotSupported))
+}
+
+func TestProvisionAction_CertManagerUnavailable(t *testing.T) {
+	g := NewWithT(t)
+
+	provider := &infraApi.DatabaseProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared-pg"},
+		Spec: infraApi.DatabaseProviderSpec{
+			Type: infraApi.ProviderTypeExternal,
+			External: &infraApi.ExternalProviderSpec{
+				ConnectionSecretRef: corev1.SecretReference{Namespace: "db-admin", Name: "external-admin"},
+				ClientAuth: &infraApi.ExternalProviderClientAuthSpec{
+					IssuerRef: infraApi.CertManagerIssuerRef{Name: "pg-client-ca"},
+				},
+			},
+		},
+		Status: infraApi.DatabaseProviderStatus{
+			Status: fwapi.Status{
+				Conditions: []fwapi.Condition{{
+					Type:   "Reachable",
+					Status: metav1.ConditionTrue,
+				}},
+			},
+		},
+	}
+	claim := &infraApi.DatabaseClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "analytics", Namespace: "app", UID: "claim-uid"},
+		Spec: infraApi.DatabaseClaimSpec{
+			Provider: infraApi.ProviderRef{Name: "shared-pg"},
+			Database: "analytics",
+			Auth:     &infraApi.DatabaseClaimAuthSpec{Method: infraApi.DatabaseClaimAuthClientCertificate},
+		},
+		Status: infraApi.DatabaseClaimStatus{Provider: "shared-pg"},
 	}
 
 	cli := fake.NewClientBuilder().WithScheme(claimTestScheme(t)).WithObjects(provider, claim).Build()

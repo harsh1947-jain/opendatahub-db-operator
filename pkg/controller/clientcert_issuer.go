@@ -135,6 +135,12 @@ func resolveExternalClientCertificateIssuer(
 			Detail:   "spec.external.clientAuth.issuerRef.kind must be Issuer",
 		}
 	}
+	if ref.Group != gvk.CertManagerIssuer.Group {
+		return ClientCertificateIssuer{}, claimerrors.ClientCertificateNotSupported{
+			Provider: provider.Name,
+			Detail:   "spec.external.clientAuth.issuerRef.group must be cert-manager.io",
+		}
+	}
 
 	return ClientCertificateIssuer{
 		Namespace: operatorNamespace,
@@ -198,6 +204,88 @@ func GetClientCertificateIssuer(
 		return fmt.Errorf("getting %s %q: %w", resolved.IssuerRef.Kind, key.String(), err)
 	}
 	return nil
+}
+
+// ClientCertificateIssuanceBlocker returns a short cert-manager reason when
+// issuance is stuck. Empty means the Secret is still pending (including
+// Certificate Ready=False/Issuing). Get errors other than NotFound are
+// ignored so a status read cannot masquerade as an issuance failure.
+func ClientCertificateIssuanceBlocker(
+	ctx context.Context,
+	reader client.Reader,
+	issuer ClientCertificateIssuer,
+	certificateName string,
+) string {
+	if reader == nil || issuer.Namespace == "" || certificateName == "" {
+		return ""
+	}
+
+	cert := &unstructured.Unstructured{}
+	cert.SetGroupVersionKind(gvk.CertManagerCertificate)
+	if err := reader.Get(ctx, client.ObjectKey{Name: certificateName, Namespace: issuer.Namespace}, cert); err == nil {
+		if detail := certificateIssuanceBlocker(cert); detail != "" {
+			return detail
+		}
+	}
+
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(issuerGVK(issuer.IssuerRef))
+	key := client.ObjectKey{Name: issuer.IssuerRef.Name, Namespace: issuer.Namespace}
+	if err := reader.Get(ctx, key, obj); err != nil {
+		return ""
+	}
+	return issuerIssuanceBlocker(obj)
+}
+
+const certManagerConditionFalse = "False"
+
+func certificateIssuanceBlocker(cert *unstructured.Unstructured) string {
+	status, reason := conditionByType(cert, "Issuing")
+	failed, _, _ := unstructured.NestedInt64(cert.Object, "status", "failedIssuanceAttempts")
+	// Issuing=False with reason Issued is a successful issue, not a failure.
+	if status == certManagerConditionFalse && reason != "Issued" && (failed > 0 || reason != "") {
+		return formatIssuanceBlocker("Certificate", reason, cert)
+	}
+	if failed > 0 {
+		return formatIssuanceBlocker("Certificate", "Failed", cert)
+	}
+	return ""
+}
+
+func issuerIssuanceBlocker(issuer *unstructured.Unstructured) string {
+	status, reason := conditionByType(issuer, "Ready")
+	if status != certManagerConditionFalse {
+		return ""
+	}
+	return formatIssuanceBlocker("Issuer", reason, issuer)
+}
+
+func conditionByType(obj *unstructured.Unstructured, condType string) (status, reason string) {
+	conds, _, _ := unstructured.NestedSlice(obj.Object, "status", "conditions")
+	for _, cond := range conds {
+		fields, ok := cond.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fields["type"] != condType {
+			continue
+		}
+		status, _ = fields["status"].(string)
+		reason, _ = fields["reason"].(string)
+		return status, reason
+	}
+	return "", ""
+}
+
+// formatIssuanceBlocker keeps claim status free of signer condition
+// messages (Secret names, keypair errors). Reason plus kind/ns/name is
+// enough for an admin to inspect the Issuer or Certificate.
+func formatIssuanceBlocker(kind, reason string, obj *unstructured.Unstructured) string {
+	ref := obj.GetNamespace() + "/" + obj.GetName()
+	if reason == "" {
+		return kind + " is not ready; inspect " + kind + " " + ref
+	}
+	return kind + " " + reason + "; inspect " + kind + " " + ref
 }
 
 // DesiredClientCertificate is the cert-manager Certificate for a

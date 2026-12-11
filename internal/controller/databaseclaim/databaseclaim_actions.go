@@ -98,6 +98,16 @@ func (m *Controller) provisionAction(ctx context.Context, rr *odhtypes.Reconcili
 	}
 
 	if dbcontroller.EffectiveAuthMethod(obj) == infraApi.DatabaseClaimAuthClientCertificate {
+		// Remove this Internal-only gate when RHAI-138520 wires client-CA
+		// issuance and PostgreSQL certificate logins. Until then, refuse
+		// before opening Postgres so we never request a Certificate or
+		// publish verify-full credentials the server would reject.
+		if provider.Spec.Type == infraApi.ProviderTypeInternal {
+			return m.stopClientCertificate(rr, claimerrors.ClientCertificateNotSupported{
+				Provider: provider.Name,
+				Detail:   "Internal PostgreSQL does not accept certificate logins yet",
+			})
+		}
 		if err := dbcontroller.RequireCertManagerForClientCertificates(ctx, rr.Client); err != nil {
 			return m.stopClientCertificate(rr, err)
 		}
