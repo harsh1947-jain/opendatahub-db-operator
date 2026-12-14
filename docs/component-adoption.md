@@ -62,10 +62,12 @@ Mount the Secret as files in the component Pod. The Secret has discrete fields,
 not a connection URI. Password claims (the default) publish `host`, `port`,
 `user`, `password`, `dbname`, and `sslmode`. ClientCertificate `DatabaseClaim`s
 omit `password`, set `sslmode` to `verify-full`, and add `tls.crt`/`tls.key`;
-mount those as the driver's client certificate and key. `SchemaClaim` adds
-`schema` and stays password-based; a provider with a CA also adds `ca.crt`.
-Configure your PostgreSQL driver from these fields and use `schema` in
-migrations or the connection's search path. See the
+mount those as the driver's client certificate and key (and do not inject a
+password). Administrator setup for External client certificates is in
+[External client-certificate login](external-client-certificates.md).
+`SchemaClaim` adds `schema` and stays password-based; a provider with a CA also
+adds `ca.crt`. Configure your PostgreSQL driver from these fields and use
+`schema` in migrations or the connection's search path. See the
 [credential contract](../ARCHITECTURE.md#credential-contract).
 
 This Job is a runnable connection and migration check. Save it as

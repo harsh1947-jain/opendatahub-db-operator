@@ -173,14 +173,21 @@ func (p DatabaseProvisioner) prepareClientCertificateIssuer(ctx context.Context)
 }
 
 func (p DatabaseProvisioner) ensureCertLoginRole(ctx context.Context, role string, roleExists bool) error {
-	if roleExists {
-		return nil
+	if !roleExists {
+		if err := postgres.EnsureCertLoginRole(ctx, p.Postgres, role); err != nil {
+			return dbcontroller.WrapQuickRetry("creating cert login role", err)
+		}
+		if err := postgres.ClearRolePassword(ctx, p.Postgres, role); err != nil {
+			return dbcontroller.WrapQuickRetry("clearing cert login password", err)
+		}
 	}
-	if err := postgres.EnsureCertLoginRole(ctx, p.Postgres, role); err != nil {
-		return dbcontroller.WrapQuickRetry("creating cert login role", err)
+	// Membership must run every Ensure so a static +odh_client_certificate HBA
+	// line keeps matching after the login role already exists.
+	if err := postgres.EnsureClientCertificateGroup(ctx, p.Postgres); err != nil {
+		return dbcontroller.WrapQuickRetry("ensuring client certificate group", err)
 	}
-	if err := postgres.ClearRolePassword(ctx, p.Postgres, role); err != nil {
-		return dbcontroller.WrapQuickRetry("clearing cert login password", err)
+	if err := postgres.GrantClientCertificateGroup(ctx, p.Postgres, role); err != nil {
+		return dbcontroller.WrapQuickRetry("granting client certificate group", err)
 	}
 	return nil
 }
@@ -254,12 +261,16 @@ func (p DatabaseProvisioner) publishClientCertificateCredentials(
 	issuer dbcontroller.ClientCertificateIssuer,
 	role, database string,
 ) error {
+	caPEM, err := dbcontroller.ClientCertificateIssuerCAPEM(ctx, p.Client, issuer)
+	if err != nil {
+		return err
+	}
 	certPEM, keyPEM, err := p.issuanceTLSPair(ctx, issuer)
 	if err == nil {
-		err = dbcontroller.ValidateClientCertificatePair(certPEM, keyPEM, role)
+		err = dbcontroller.ValidateClientCertificatePair(certPEM, keyPEM, role, caPEM)
 	}
 	if err != nil {
-		if !clientCertificateSecretUsable(secret, p.Claim.UID, role) {
+		if !clientCertificateSecretUsable(secret, p.Claim.UID, role, caPEM) {
 			return err
 		}
 		// Keep the usable pair, but rewrite connection fields so host/port/CA
@@ -299,12 +310,12 @@ func (p DatabaseProvisioner) certificateNotReady(ctx context.Context, issuer dbc
 	}
 }
 
-func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string) bool {
+func clientCertificateSecretUsable(secret *corev1.Secret, claimUID types.UID, role string, caPEM []byte) bool {
 	if secret == nil || secret.ResourceVersion == "" {
 		return false
 	}
 	cert, key := secret.Data[postgres.SecretKeyTLSCert], secret.Data[postgres.SecretKeyTLSKey]
-	if dbcontroller.ValidateClientCertificatePair(cert, key, role) != nil {
+	if dbcontroller.ValidateClientCertificatePair(cert, key, role, caPEM) != nil {
 		return false
 	}
 	return dbcontroller.CredentialStampMatches(secret, claimUID, role)

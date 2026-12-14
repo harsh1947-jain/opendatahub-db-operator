@@ -29,6 +29,7 @@ import (
 	"time"
 
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -503,8 +504,103 @@ func TestDesiredClientCertificate(t *testing.T) {
 
 func TestValidateClientCertificatePair_EmptyIsNotReady(t *testing.T) {
 	g := NewWithT(t)
-	g.Expect(controller.ValidateClientCertificatePair(nil, nil, "role")).
+	g.Expect(controller.ValidateClientCertificatePair(nil, nil, "role", nil)).
 		To(MatchError(claimerrors.CertificateNotReady{}))
+}
+
+func TestValidateClientCertificatePair_RequiresCurrentIssuerCA(t *testing.T) {
+	g := NewWithT(t)
+	const role = "c_claim_role"
+
+	caCert, caKey := testCA(t, "client-ca")
+	leafCert, leafKey := leafSignedBy(t, role, caCert, caKey)
+	g.Expect(controller.ValidateClientCertificatePair(leafCert, leafKey, role, caCert)).
+		NotTo(HaveOccurred())
+
+	otherCA, _ := testCA(t, "other-ca")
+	g.Expect(controller.ValidateClientCertificatePair(leafCert, leafKey, role, otherCA)).
+		To(MatchError(claimerrors.CertificateInvalid{
+			Detail: "leaf certificate is not signed by the current issuer CA",
+		}))
+}
+
+func TestClientCertificateIssuerCAPEM(t *testing.T) {
+	g := NewWithT(t)
+	caCert, _ := testCA(t, "client-ca")
+	issuer := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
+	g.Expect(unstructured.SetNestedField(issuer.Object, "rhai-db-client-ca", "spec", "ca", "secretName")).To(Succeed())
+	caSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db-client-ca", Namespace: "opendatahub-db"},
+		Data:       map[string][]byte{postgres.SecretKeyTLSCert: caCert},
+	}
+	cli := fake.NewClientBuilder().WithObjects(issuer, caSecret).Build()
+
+	got, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, controller.ClientCertificateIssuer{
+		Namespace: "opendatahub-db",
+		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
+	})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got).To(Equal(caCert))
+}
+
+func TestClientCertificateIssuerCAPEM_MissingCASecret(t *testing.T) {
+	g := NewWithT(t)
+	issuer := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
+	g.Expect(unstructured.SetNestedField(issuer.Object, "rhai-db-client-ca", "spec", "ca", "secretName")).To(Succeed())
+	cli := fake.NewClientBuilder().WithObjects(issuer).Build()
+
+	_, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, controller.ClientCertificateIssuer{
+		Namespace: "opendatahub-db",
+		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
+	})
+	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{
+		Detail: "Issuer CA Secret not found; inspect Secret opendatahub-db/rhai-db-client-ca",
+	}))
+}
+
+func testCA(t *testing.T, cn string) (certPEM []byte, key *ecdsa.PrivateKey) {
+	t.Helper()
+	g := NewWithT(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), key
+}
+
+func leafSignedBy(t *testing.T, cn string, caCertPEM []byte, caKey *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
+	t.Helper()
+	g := NewWithT(t)
+	block, _ := pem.Decode(caCertPEM)
+	g.Expect(block).NotTo(BeNil())
+	caCert, err := x509.ParseCertificate(block.Bytes)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+	g.Expect(err).NotTo(HaveOccurred())
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 }
 
 func TestDesiredClientCertificate_IncompleteInput(t *testing.T) {

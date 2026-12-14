@@ -212,7 +212,8 @@ func (e CertificateNotReady) Error() string {
 }
 
 // CertificateInvalid is returned when issuance material cannot be published
-// (mismatched pair, wrong CN, or expired leaf).
+// (mismatched pair, wrong CN, expired leaf, or leaf not signed by the current
+// Issuer CA).
 type CertificateInvalid struct {
 	Detail string
 }

@@ -24,6 +24,7 @@ import (
 	"maps"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -345,9 +346,65 @@ func clientCertificateURI(uid types.UID) string {
 	return "urn:opendatahub:databaseclaim:" + string(uid)
 }
 
+// ClientCertificateIssuerCAPEM loads the CA certificate PEM from the resolved
+// Issuer's spec.ca.secretName Secret (tls.crt). Missing Issuer is IssuerNotFound;
+// a missing or empty CA Secret is CertificateNotReady so the claim waits.
+func ClientCertificateIssuerCAPEM(
+	ctx context.Context,
+	reader client.Reader,
+	issuer ClientCertificateIssuer,
+) ([]byte, error) {
+	issuer.IssuerRef = normalizeIssuerRef(issuer.IssuerRef)
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(issuerGVK(issuer.IssuerRef))
+	key := client.ObjectKey{Name: issuer.IssuerRef.Name, Namespace: issuer.Namespace}
+	if err := reader.Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, claimerrors.IssuerNotFound{
+				Name:      issuer.IssuerRef.Name,
+				Namespace: key.Namespace,
+				Kind:      issuer.IssuerRef.Kind,
+			}
+		}
+		return nil, fmt.Errorf("getting %s %q: %w", issuer.IssuerRef.Kind, key.String(), err)
+	}
+
+	secretName, found, err := unstructured.NestedString(obj.Object, "spec", "ca", "secretName")
+	if err != nil {
+		return nil, fmt.Errorf("reading Issuer %q CA secretName: %w", key.String(), err)
+	}
+	if !found || secretName == "" {
+		return nil, claimerrors.CertificateNotReady{
+			Detail: "Issuer has no spec.ca.secretName; inspect Issuer " + key.Namespace + "/" + key.Name,
+		}
+	}
+
+	caSecret := &corev1.Secret{}
+	caKey := client.ObjectKey{Namespace: issuer.Namespace, Name: secretName}
+	if err := reader.Get(ctx, caKey, caSecret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, claimerrors.CertificateNotReady{
+				Detail: "Issuer CA Secret not found; inspect Secret " + caKey.Namespace + "/" + caKey.Name,
+			}
+		}
+		return nil, fmt.Errorf("getting Issuer CA Secret %q: %w", caKey.String(), err)
+	}
+	caPEM := caSecret.Data[postgres.SecretKeyTLSCert]
+	if len(caPEM) == 0 {
+		return nil, claimerrors.CertificateNotReady{
+			Detail: "Issuer CA Secret is missing tls.crt; inspect Secret " + caKey.Namespace + "/" + caKey.Name,
+		}
+	}
+	if !x509.NewCertPool().AppendCertsFromPEM(caPEM) {
+		return nil, claimerrors.CertificateInvalid{Detail: "issuer CA is not a parseable PEM certificate"}
+	}
+	return caPEM, nil
+}
+
 // ValidateClientCertificatePair reports whether certPEM/keyPEM are a matching
-// pair, currently valid, and issued for role (the PostgreSQL login / CN).
-func ValidateClientCertificatePair(certPEM, keyPEM []byte, role string) error {
+// pair, currently valid, issued for role (the PostgreSQL login / CN), and
+// signed by caPEM (the current Issuer CA).
+func ValidateClientCertificatePair(certPEM, keyPEM []byte, role string, caPEM []byte) error {
 	if len(certPEM) == 0 || len(keyPEM) == 0 {
 		return claimerrors.CertificateNotReady{}
 	}
@@ -368,6 +425,19 @@ func ValidateClientCertificatePair(certPEM, keyPEM []byte, role string) error {
 	}
 	if leaf.Subject.CommonName != role {
 		return claimerrors.CertificateInvalid{Detail: "certificate commonName does not match the claim role"}
+	}
+	if len(caPEM) == 0 {
+		return claimerrors.CertificateNotReady{}
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return claimerrors.CertificateInvalid{Detail: "issuer CA is not a parseable PEM certificate"}
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots:     roots,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return claimerrors.CertificateInvalid{Detail: "leaf certificate is not signed by the current issuer CA"}
 	}
 	return nil
 }
