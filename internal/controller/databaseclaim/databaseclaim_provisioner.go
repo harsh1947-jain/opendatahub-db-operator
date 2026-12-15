@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -118,11 +119,12 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 
 	certMode := dbcontroller.EffectiveAuthMethod(p.Claim) == infraApi.DatabaseClaimAuthClientCertificate
 	var issuer dbcontroller.ClientCertificateIssuer
+	var issuerObj *unstructured.Unstructured
 	if certMode {
 		// Resolve the issuer before RoleExists so a claim that cannot issue
 		// yet does not spend a PostgreSQL round trip on every requeue.
 		var err error
-		issuer, err = p.prepareClientCertificateIssuer(ctx)
+		issuer, issuerObj, err = p.prepareClientCertificateIssuer(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +151,7 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 		}
 	}
 	if certMode {
-		if err := p.publishClientCertificateCredentials(ctx, secret, issuer, role, database); err != nil {
+		if err := p.publishClientCertificateCredentials(ctx, secret, issuer, issuerObj, role, database); err != nil {
 			return nil, err
 		}
 	}
@@ -158,21 +160,37 @@ func (p DatabaseProvisioner) Ensure(ctx context.Context) (*corev1.Secret, error)
 	return secret, nil
 }
 
-func (p DatabaseProvisioner) prepareClientCertificateIssuer(ctx context.Context) (dbcontroller.ClientCertificateIssuer, error) {
+func (p DatabaseProvisioner) prepareClientCertificateIssuer(
+	ctx context.Context,
+) (dbcontroller.ClientCertificateIssuer, *unstructured.Unstructured, error) {
 	issuer, err := dbcontroller.ResolveClientCertificateIssuer(p.Provider, p.OperatorNamespace)
 	if err != nil {
-		return dbcontroller.ClientCertificateIssuer{}, err
+		return dbcontroller.ClientCertificateIssuer{}, nil, err
 	}
 	if err := dbcontroller.RequireClientCertificateServerTrust(p.Provider.Name, p.ProviderConfig); err != nil {
-		return dbcontroller.ClientCertificateIssuer{}, err
+		return dbcontroller.ClientCertificateIssuer{}, nil, err
 	}
-	if err := dbcontroller.GetClientCertificateIssuer(ctx, p.Client, issuer); err != nil {
-		return dbcontroller.ClientCertificateIssuer{}, err
+	issuerObj, err := dbcontroller.GetClientCertificateIssuer(ctx, p.Client, issuer)
+	if err != nil {
+		return dbcontroller.ClientCertificateIssuer{}, nil, err
 	}
-	return issuer, nil
+	return issuer, issuerObj, nil
 }
 
 func (p DatabaseProvisioner) ensureCertLoginRole(ctx context.Context, role string, roleExists bool) error {
+	// PostgreSQL 16 is the first version that can grant group membership
+	// without INHERIT or SET. Older membership would let every certificate
+	// login assume odh_client_certificate.
+	version, err := postgres.ServerVersion(ctx, p.Postgres)
+	if err != nil {
+		return dbcontroller.WrapQuickRetry("reading PostgreSQL server version", err)
+	}
+	if version.Major < postgres.ClientCertificateGroupMinMajor {
+		return claimerrors.ClientCertificatePostgresVersionUnsupported{
+			Version: version.String(),
+			Minimum: postgres.ClientCertificateGroupMinMajor,
+		}
+	}
 	if !roleExists {
 		if err := postgres.EnsureCertLoginRole(ctx, p.Postgres, role); err != nil {
 			return dbcontroller.WrapQuickRetry("creating cert login role", err)
@@ -259,10 +277,16 @@ func (p DatabaseProvisioner) publishClientCertificateCredentials(
 	ctx context.Context,
 	secret *corev1.Secret,
 	issuer dbcontroller.ClientCertificateIssuer,
+	issuerObj *unstructured.Unstructured,
 	role, database string,
 ) error {
-	caPEM, err := dbcontroller.ClientCertificateIssuerCAPEM(ctx, p.Client, issuer)
+	caPEM, err := dbcontroller.ClientCertificateIssuerCAPEM(ctx, p.Client, issuerObj)
 	if err != nil {
+		// Fail closed: without the current Issuer CA we cannot verify a pair
+		// (including clientCertificateSecretUsable below). A transient API
+		// error therefore looks like not-ready until the next successful
+		// reconcile, same as refusing to keep credentials we cannot re-check
+		// after rotation.
 		return err
 	}
 	certPEM, keyPEM, err := p.issuanceTLSPair(ctx, issuer)

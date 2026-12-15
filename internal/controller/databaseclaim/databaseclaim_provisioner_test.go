@@ -788,8 +788,9 @@ func TestEnsure_PasswordDoesNotGrantClientCertificateGroup(t *testing.T) {
 	claim := sampleClaim("analytics")
 	claim.UID = "550e8400-e29b-41d4-a716-446655440000"
 	pg := &trackingClient{
-		cfg:       providerConfig(),
-		databases: map[string]bool{"analytics": true},
+		cfg:              providerConfig(),
+		databases:        map[string]bool{"analytics": true},
+		serverVersionNum: 150004,
 	}
 
 	_, err := databaseclaim.DatabaseProvisioner{
@@ -806,6 +807,35 @@ func TestEnsure_PasswordDoesNotGrantClientCertificateGroup(t *testing.T) {
 	g.Expect(pg.createdRoles).NotTo(ContainElement(postgres.ClientCertificateGroup))
 	g.Expect(pg.execSQLs).NotTo(ContainElement(ContainSubstring(
 		postgres.QuoteIdentifier(postgres.ClientCertificateGroup))))
+}
+
+func TestEnsure_ClientCertificateRejectsPostgreSQLBefore16(t *testing.T) {
+	g := NewWithT(t)
+	claim := clientCertClaim()
+	caCert, _ := clientCA(t)
+	issuer, caSecret := clientCAIssuerWithSecret(t, caCert)
+	pg := &trackingClient{
+		cfg:              tlsReadyConfig(t),
+		databases:        map[string]bool{"analytics": true},
+		serverVersionNum: 150004,
+	}
+
+	_, err := databaseclaim.DatabaseProvisioner{
+		Client:            fakeClient(t, issuer, caSecret),
+		Claim:             claim,
+		Provider:          internalClientAuthProvider(),
+		Postgres:          pg,
+		ProviderConfig:    tlsReadyConfig(t),
+		ClientFactory:     testDBClientFactory(pg),
+		OperatorNamespace: "odh-db-operator-system",
+	}.Ensure(context.Background())
+
+	g.Expect(err).To(MatchError(claimerrors.ClientCertificatePostgresVersionUnsupported{
+		Version: "15.4",
+		Minimum: postgres.ClientCertificateGroupMinMajor,
+	}))
+	g.Expect(pg.createdRoles).To(BeEmpty())
+	g.Expect(pg.execSQLs).To(BeEmpty())
 }
 
 func TestEnsure_ClientCertificateUnsupportedProvider(t *testing.T) {
@@ -915,7 +945,7 @@ func clientCertClaim() *infraApi.DatabaseClaim {
 }
 
 func clientCertificateGroupGrantSQL(role string) string {
-	return fmt.Sprintf("GRANT %s TO %s",
+	return fmt.Sprintf("GRANT %s TO %s WITH INHERIT FALSE, SET FALSE",
 		postgres.QuoteIdentifier(postgres.ClientCertificateGroup),
 		postgres.QuoteIdentifier(role))
 }
@@ -1040,6 +1070,8 @@ type trackingClient struct {
 	extensionAvailableByName map[string]bool
 	execSQLs                 []string
 	parent                   *trackingClient
+	// serverVersionNum is PostgreSQL server_version_num. Zero means 16.0.
+	serverVersionNum int
 }
 
 func (t *trackingClient) root() *trackingClient {
@@ -1107,6 +1139,12 @@ func (t *trackingClient) QueryRow(_ context.Context, sql string, args ...any) (p
 		root.roles = map[string]bool{}
 	}
 	switch {
+	case strings.Contains(sql, "server_version_num"):
+		version := root.serverVersionNum
+		if version == 0 {
+			version = 160000
+		}
+		return intRow{version}, nil
 	case strings.Contains(sql, "pg_database"):
 		name, _ := args[0].(string)
 		return boolRow{root.databases[name]}, nil
@@ -1134,6 +1172,20 @@ func (t *trackingClient) QueryRow(_ context.Context, sql string, args ...any) (p
 	default:
 		return boolRow{false}, nil
 	}
+}
+
+type intRow struct{ v int }
+
+func (r intRow) Scan(dest ...any) error {
+	if len(dest) != 1 {
+		return fmt.Errorf("expected 1 dest")
+	}
+	ptr, ok := dest[0].(*int)
+	if !ok {
+		return fmt.Errorf("expected *int")
+	}
+	*ptr = r.v
+	return nil
 }
 
 type boolRow struct{ v bool }

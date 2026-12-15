@@ -103,12 +103,7 @@ func TestExternalClientCertificateClaimLifecycle(t *testing.T) {
 	}
 	g.Expect(cli.Create(ctx, provider)).To(Succeed())
 	t.Cleanup(func() {
-		cleanupCtx, done := context.WithTimeout(context.Background(), time.Minute)
-		defer done()
-		err := cli.Delete(cleanupCtx, provider, client.Preconditions{UID: &provider.UID})
-		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			t.Errorf("cleaning external provider: %v", err)
-		}
+		deleteProviderAfterClaimsGone(t, cli, provider, namespace.Name)
 	})
 	g.Eventually(func(g Gomega) {
 		current := &infraapi.DatabaseProvider{}
@@ -129,12 +124,7 @@ func TestExternalClientCertificateClaimLifecycle(t *testing.T) {
 	}
 	g.Expect(cli.Create(ctx, passwordClaim)).To(Succeed())
 	t.Cleanup(func() {
-		cleanupCtx, done := context.WithTimeout(context.Background(), time.Minute)
-		defer done()
-		err := cli.Delete(cleanupCtx, passwordClaim, client.Preconditions{UID: &passwordClaim.UID})
-		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			t.Errorf("cleaning password claim: %v", err)
-		}
+		deleteDatabaseClaimAndWait(t, cli, passwordClaim)
 	})
 
 	waitClaimProvisioned(t, ctx, cli, certA)
@@ -149,7 +139,8 @@ func TestExternalClientCertificateClaimLifecycle(t *testing.T) {
 	} {
 		g.Expect(certASecret.Data[key]).NotTo(BeEmpty(), "cert claim Secret needs %q", key)
 	}
-	g.Expect(certASecret.Data).NotTo(HaveKey(postgres.SecretKeyPassword))
+	_, hasPassword := certASecret.Data[postgres.SecretKeyPassword]
+	g.Expect(hasPassword).To(BeFalse(), "cert claim Secret must omit password")
 	g.Expect(string(certASecret.Data[postgres.SecretKeySSLMode])).To(Equal(postgres.SSLModeVerifyFull))
 	g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(certA), certA)).To(Succeed())
 	g.Expect(string(certASecret.Data[postgres.SecretKeyUser])).To(Equal(
@@ -236,12 +227,7 @@ func TestExternalClientCertificateMissingAdminCA(t *testing.T) {
 	}
 	g.Expect(cli.Create(ctx, provider)).To(Succeed())
 	t.Cleanup(func() {
-		cleanupCtx, done := context.WithTimeout(context.Background(), time.Minute)
-		defer done()
-		err := cli.Delete(cleanupCtx, provider, client.Preconditions{UID: &provider.UID})
-		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			t.Errorf("cleaning external provider: %v", err)
-		}
+		deleteProviderAfterClaimsGone(t, cli, provider, namespace.Name)
 	})
 	g.Eventually(func(g Gomega) {
 		current := &infraapi.DatabaseProvider{}
@@ -390,14 +376,51 @@ func createClientCertificateClaim(
 	}
 	g.Expect(cli.Create(ctx, claim)).To(Succeed())
 	t.Cleanup(func() {
-		cleanupCtx, done := context.WithTimeout(context.Background(), time.Minute)
-		defer done()
-		err := cli.Delete(cleanupCtx, claim, client.Preconditions{UID: &claim.UID})
-		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-			t.Errorf("cleaning database claim %s: %v", claim.Name, err)
-		}
+		deleteDatabaseClaimAndWait(t, cli, claim)
 	})
 	return claim
+}
+
+// deleteDatabaseClaimAndWait submits Delete and waits until the claim is gone
+// so DropRole can finish while the provider still exists.
+func deleteDatabaseClaimAndWait(t *testing.T, cli client.Client, claim *infraapi.DatabaseClaim) {
+	t.Helper()
+	cleanupCtx, done := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer done()
+	err := cli.Delete(cleanupCtx, claim, client.Preconditions{UID: &claim.UID})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		t.Errorf("cleaning database claim %s: %v", claim.Name, err)
+		return
+	}
+	NewWithT(t).Eventually(func(g Gomega) {
+		current := &infraapi.DatabaseClaim{}
+		getErr := cli.Get(cleanupCtx, client.ObjectKeyFromObject(claim), current)
+		g.Expect(apierrors.IsNotFound(getErr)).To(BeTrue(), "claim %s still exists: %v", claim.Name, getErr)
+	}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+}
+
+// deleteProviderAfterClaimsGone waits for every DatabaseClaim in claimNamespace
+// to disappear before deleting the provider, so a late provider Delete cannot
+// skip DropRole on a still-finalizing claim.
+func deleteProviderAfterClaimsGone(
+	t *testing.T,
+	cli client.Client,
+	provider *infraapi.DatabaseProvider,
+	claimNamespace string,
+) {
+	t.Helper()
+	cleanupCtx, done := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer done()
+	NewWithT(t).Eventually(func(g Gomega) {
+		list := &infraapi.DatabaseClaimList{}
+		g.Expect(cli.List(cleanupCtx, list, client.InNamespace(claimNamespace))).To(Succeed())
+		g.Expect(list.Items).To(BeEmpty(), "claims still present in %s", claimNamespace)
+	}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+
+	err := cli.Delete(cleanupCtx, provider, client.Preconditions{UID: &provider.UID})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		t.Errorf("cleaning external provider: %v", err)
+	}
 }
 
 func waitClaimProvisioned(t *testing.T, ctx context.Context, cli client.Client, claim *infraapi.DatabaseClaim) {

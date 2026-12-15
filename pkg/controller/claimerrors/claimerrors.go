@@ -142,6 +142,21 @@ func (e ClientCertificateNotSupported) Error() string {
 	return fmt.Sprintf("DatabaseProvider %q does not support ClientCertificate authentication: %s", e.Provider, e.Detail)
 }
 
+// ClientCertificatePostgresVersionUnsupported is returned when the server is
+// older than the minimum that can grant HBA-only client-certificate group
+// membership. Password claims are unaffected.
+type ClientCertificatePostgresVersionUnsupported struct {
+	Version string
+	Minimum int
+}
+
+func (e ClientCertificatePostgresVersionUnsupported) Error() string {
+	return fmt.Sprintf(
+		"ClientCertificate authentication requires PostgreSQL %d or newer; server is %s",
+		e.Minimum, e.Version,
+	)
+}
+
 // ClientCertificateTLSNotReady is returned when the provider is opted in but
 // the server trust bundle is not yet usable for sslmode=verify-full.
 type ClientCertificateTLSNotReady struct {

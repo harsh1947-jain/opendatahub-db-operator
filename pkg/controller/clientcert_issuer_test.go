@@ -287,20 +287,23 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 		issuerObj := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
 		g.Expect(cli.Create(context.Background(), issuerObj)).To(Succeed())
 
-		g.Expect(controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
+		got, err := controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
 			Namespace: "opendatahub-db",
 			IssuerRef: infraApi.CertManagerIssuerRef{
 				Name:  "rhai-db-client-ca",
 				Kind:  gvk.CertManagerIssuer.Kind,
 				Group: gvk.CertManagerIssuer.Group,
 			},
-		})).To(Succeed())
+		})
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(got.GetName()).To(Equal("rhai-db-client-ca"))
+		g.Expect(got.GetNamespace()).To(Equal("opendatahub-db"))
 	})
 
 	t.Run("namespaced Issuer not found", func(t *testing.T) {
 		g := NewWithT(t)
 		cli := fake.NewClientBuilder().Build()
-		err := controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
+		got, err := controller.GetClientCertificateIssuer(context.Background(), cli, controller.ClientCertificateIssuer{
 			Namespace: "opendatahub-db",
 			IssuerRef: infraApi.CertManagerIssuerRef{
 				Name:  "missing",
@@ -308,6 +311,7 @@ func TestGetClientCertificateIssuer(t *testing.T) {
 				Group: gvk.CertManagerIssuer.Group,
 			},
 		})
+		g.Expect(got).To(BeNil())
 		g.Expect(err).To(MatchError(claimerrors.IssuerNotFound{
 			Name:      "missing",
 			Namespace: "opendatahub-db",
@@ -524,6 +528,25 @@ func TestValidateClientCertificatePair_RequiresCurrentIssuerCA(t *testing.T) {
 		}))
 }
 
+func TestValidateClientCertificatePair_TrustsOnlyFirstCertInBundle(t *testing.T) {
+	g := NewWithT(t)
+	const role = "c_claim_role"
+
+	signingCA, signingKey := testCA(t, "signing-ca")
+	otherCA, otherKey := testCA(t, "other-ca")
+	bundle := append(append([]byte{}, signingCA...), otherCA...)
+
+	okLeaf, okKey := leafSignedBy(t, role, signingCA, signingKey)
+	g.Expect(controller.ValidateClientCertificatePair(okLeaf, okKey, role, bundle)).
+		NotTo(HaveOccurred())
+
+	badLeaf, badKey := leafSignedBy(t, role, otherCA, otherKey)
+	g.Expect(controller.ValidateClientCertificatePair(badLeaf, badKey, role, bundle)).
+		To(MatchError(claimerrors.CertificateInvalid{
+			Detail: "leaf certificate is not signed by the current issuer CA",
+		}))
+}
+
 func TestClientCertificateIssuerCAPEM(t *testing.T) {
 	g := NewWithT(t)
 	caCert, _ := testCA(t, "client-ca")
@@ -533,12 +556,9 @@ func TestClientCertificateIssuerCAPEM(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "rhai-db-client-ca", Namespace: "opendatahub-db"},
 		Data:       map[string][]byte{postgres.SecretKeyTLSCert: caCert},
 	}
-	cli := fake.NewClientBuilder().WithObjects(issuer, caSecret).Build()
+	cli := fake.NewClientBuilder().WithObjects(caSecret).Build()
 
-	got, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, controller.ClientCertificateIssuer{
-		Namespace: "opendatahub-db",
-		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
-	})
+	got, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, issuer)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(got).To(Equal(caCert))
 }
@@ -547,12 +567,9 @@ func TestClientCertificateIssuerCAPEM_MissingCASecret(t *testing.T) {
 	g := NewWithT(t)
 	issuer := certManagerObject(gvk.CertManagerIssuer, "rhai-db-client-ca", "opendatahub-db")
 	g.Expect(unstructured.SetNestedField(issuer.Object, "rhai-db-client-ca", "spec", "ca", "secretName")).To(Succeed())
-	cli := fake.NewClientBuilder().WithObjects(issuer).Build()
+	cli := fake.NewClientBuilder().Build()
 
-	_, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, controller.ClientCertificateIssuer{
-		Namespace: "opendatahub-db",
-		IssuerRef: infraApi.CertManagerIssuerRef{Name: "rhai-db-client-ca"},
-	})
+	_, err := controller.ClientCertificateIssuerCAPEM(context.Background(), cli, issuer)
 	g.Expect(err).To(MatchError(claimerrors.CertificateNotReady{
 		Detail: "Issuer CA Secret not found; inspect Secret opendatahub-db/rhai-db-client-ca",
 	}))

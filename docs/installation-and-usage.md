@@ -146,7 +146,7 @@ spec:
 
 For an External provider, set `spec.external.clientAuth.issuerRef` to a
 namespaced cert-manager `Issuer` in the operator namespace before claims opt in.
-Administrators must also configure PostgreSQL client-CA trust, group HBA, and
+Administrators must also configure PostgreSQL 16 or newer with client-CA trust, group HBA, and
 privileges; see
 [External client-certificate login](external-client-certificates.md).
 

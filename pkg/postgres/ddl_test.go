@@ -197,14 +197,26 @@ func TestDDL_GrantClientCertificateGroup(t *testing.T) {
 	g.Expect(postgres.GrantClientCertificateGroup(ctx, pool, role)).To(Succeed())
 	g.Expect(postgres.GrantClientCertificateGroup(ctx, pool, role)).To(Succeed())
 
-	row, err := pool.QueryRow(ctx,
-		"SELECT pg_has_role($1, $2, 'MEMBER')",
-		role, postgres.ClientCertificateGroup,
-	)
-	g.Expect(err).NotTo(HaveOccurred())
-	var isMember bool
-	g.Expect(row.Scan(&isMember)).To(Succeed())
-	g.Expect(isMember).To(BeTrue())
+	for _, privilege := range []struct {
+		name string
+		want bool
+	}{
+		{name: "MEMBER", want: true},
+		{name: "USAGE", want: false},
+		{name: "SET", want: false},
+	} {
+		t.Run(privilege.name, func(t *testing.T) {
+			g := NewWithT(t)
+			row, err := pool.QueryRow(ctx,
+				"SELECT pg_has_role($1, $2, $3)",
+				role, postgres.ClientCertificateGroup, privilege.name,
+			)
+			g.Expect(err).NotTo(HaveOccurred())
+			var allowed bool
+			g.Expect(row.Scan(&allowed)).To(Succeed())
+			g.Expect(allowed).To(Equal(privilege.want))
+		})
+	}
 }
 
 func TestDDL_EnsureRole_DoesNotGrantClientCertificateGroup(t *testing.T) {
